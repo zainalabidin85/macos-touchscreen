@@ -89,7 +89,7 @@ let swipeThreshold = 80.0         // points three fingers must travel to trigger
 let twoFingerTapTime = 0.35       // seconds
 let scrollGain: Double = {                 // --scroll-speed X (1.0 = finger speed)
     if let i = args.firstIndex(of: "--scroll-speed"), i + 1 < args.count, let v = Double(args[i + 1]), v > 0 { return v }
-    return 0.5
+    return 1.0
 }()
 let scrollDirection = args.contains("--invert-scroll") ? -1.0 : 1.0
 let hideCursorWhileTouching = !args.contains("--show-cursor")

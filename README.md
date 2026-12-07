@@ -42,7 +42,7 @@ never see real multi-touch: they get mouse, scroll and zoom events.
 
 ### From a release (no Xcode needed)
 
-1. Download `touchmouse-v1.3.0-macos.zip` from the
+1. Download `touchmouse-v1.3.1-macos.zip` from the
    [Releases page](https://github.com/zainalabidin85/macos-touchscreen/releases) and unzip it.
    It is a universal binary for Apple Silicon and Intel Macs, macOS 13 or later.
 2. In Terminal, run the installer from the unzipped folder:
@@ -73,7 +73,7 @@ swiftc -O touchmouse.swift -o touchmouse
 ./touchmouse
 ```
 
-`./package.sh 1.3.0` builds the universal release zip into `dist/`.
+`./package.sh 1.3.1` builds the universal release zip into `dist/`.
 
 ### Options
 
@@ -81,7 +81,7 @@ swiftc -O touchmouse.swift -o touchmouse
 touchmouse --displays          list displays and their indexes
 touchmouse --display N         map touches to display N (default: main display)
 touchmouse --invert-scroll     reverse scroll direction
-touchmouse --scroll-speed X    scroll speed relative to finger movement (default 0.5)
+touchmouse --scroll-speed X    scroll speed relative to finger movement (default 1.0)
 touchmouse --show-cursor       keep the pointer visible while touching
 touchmouse --probe             print raw HID values while you touch (for debugging)
 ```
