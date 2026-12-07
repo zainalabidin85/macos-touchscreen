@@ -1,11 +1,14 @@
-// touchmouse: turn any HID touchscreen into mouse input on macOS.
+// touchmouse: make any HID touchscreen behave like a touch Mac.
 // The touchscreen is found automatically (HID Digitizer page, Touch Screen usage).
 //
 //   touchmouse --displays           list displays and their indexes
 //   touchmouse --probe              print raw HID element values while you touch
-//   touchmouse [--display N] [--invert-scroll] [--scroll-speed X]
-//       tap = click, double-tap = double-click, drag = drag,
-//       hold still 0.6s = right-click, two-finger drag = scroll
+//   touchmouse [--display N] [--invert-scroll] [--scroll-speed X] [--show-cursor]
+//       tap = click, double-tap = double-click, drag = scroll, hold then drag = drag,
+//       hold = right-click, two-finger tap = right-click, two-finger drag = scroll,
+//       pinch = zoom, three-finger swipe = Mission Control / App Exposé / switch desktop.
+//       The pointer hides while you touch and comes back when the mouse moves
+//       (--show-cursor keeps it visible).
 //
 // Needs Input Monitoring + Accessibility permission for the app running it (Terminal).
 
@@ -51,13 +54,17 @@ struct Contact {
 }
 var contacts: [Int: Contact] = [:]
 
-// Gestures:
-//   one finger, lift          -> click (two quick taps -> double-click)
-//   one finger, move          -> scroll (flick for momentum)
-//   one finger, hold, move    -> drag (select text, move windows)
-//   one finger, hold, lift    -> right-click
-//   two fingers, move         -> scroll
-enum Mode { case idle, pending, held, panning, dragging, scrolling, consumed }
+// Gestures, modelled on the trackpad and the touchscreen MacBook Pro:
+//   one finger, lift            -> click (two quick taps -> double-click)
+//   one finger, move            -> scroll (flick for momentum)
+//   one finger, hold, move      -> drag (select text, move windows)
+//   one finger, hold, lift      -> right-click
+//   two fingers, tap            -> right-click
+//   two fingers, move together  -> scroll (flick for momentum; sideways = back/forward in browsers)
+//   two fingers, pinch          -> zoom
+//   three fingers, swipe        -> up: Mission Control, down: App Exposé, left/right: switch desktop
+// Scrolls carry trackpad scroll phases, so apps do their own smooth scrolling and edge bounce.
+enum Mode { case idle, pending, held, panning, dragging, twoFinger, scrolling, pinching, swiping, consumed }
 var mode = Mode.idle
 var primaryKey = 0
 var startPoint = CGPoint.zero
@@ -66,30 +73,49 @@ var lastTapTime = Date.distantPast
 var lastTapPoint = CGPoint.zero
 var clickCount: Int64 = 1
 var longPressTimer: Timer?
-var scrollCentroid = CGPoint.zero
 var scrollRemainder = CGPoint.zero
-var panVelocity = CGPoint.zero        // points/second, smoothed
-var lastPanTime = Date()
+var scrollVelocity = CGPoint.zero     // points/second, smoothed
+var lastScrollTime = Date()
 var momentumTimer: Timer?
+var twoStartTime = Date(), twoStartCentroid = CGPoint.zero, twoStartSpread = 0.0
+var lastCentroid = CGPoint.zero, lastSpread = 0.0
+var swipeStart = CGPoint.zero, swipeFingers = 0, swipeFired = false
 
 let dragThreshold = 12.0          // points a finger may wander before a tap becomes a drag
 let longPressDelay = 0.6          // seconds
 let momentumFriction = 0.95       // velocity kept per 1/60s frame after a flick
+let pinchThreshold = 15.0         // change in finger spread (points) that makes two fingers a pinch
+let swipeThreshold = 80.0         // points three fingers must travel to trigger a swipe
+let twoFingerTapTime = 0.35       // seconds
 let scrollGain: Double = {                 // --scroll-speed X (1.0 = finger speed)
     if let i = args.firstIndex(of: "--scroll-speed"), i + 1 < args.count, let v = Double(args[i + 1]), v > 0 { return v }
     return 0.5
 }()
 let scrollDirection = args.contains("--invert-scroll") ? -1.0 : 1.0
+let hideCursorWhileTouching = !args.contains("--show-cursor")
 
 func point(_ c: Contact) -> CGPoint {
     let b = CGDisplayBounds(displays[displayIndex])
     return CGPoint(x: b.origin.x + c.x * b.width, y: b.origin.y + c.y * b.height)
 }
 
+var lastPosted = CGPoint.zero         // where touchmouse last put the pointer
+var lastTouchTime = Date.distantPast
+
 func post(_ type: CGEventType, _ p: CGPoint, clicks: Int64 = 1, button: CGMouseButton = .left) {
     guard let e = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: p, mouseButton: button) else { return }
+    e.flags = []                      // a Control left over from a swipe must not turn a tap into a Control-click
     e.setIntegerValueField(.mouseEventClickState, value: clicks)
     e.post(tap: .cghidEventTap)
+    lastPosted = p
+}
+
+func pressKey(_ code: CGKeyCode, flags: CGEventFlags) {
+    for down in [true, false] {
+        guard let e = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down) else { continue }
+        e.flags = flags
+        e.post(tap: .cghidEventTap)
+    }
 }
 
 func centroid(_ fingers: [Contact]) -> CGPoint {
@@ -98,70 +124,194 @@ func centroid(_ fingers: [Contact]) -> CGPoint {
                    y: pts.map(\.y).reduce(0, +) / Double(pts.count))
 }
 
+// Mean distance of the fingers from their centroid.
+func spread(_ fingers: [Contact]) -> Double {
+    let c = centroid(fingers)
+    return fingers.map(point).map { hypot($0.x - c.x, $0.y - c.y) }.reduce(0, +) / Double(fingers.count)
+}
+
 func cancelLongPress() { longPressTimer?.invalidate(); longPressTimer = nil }
 
-func emitScroll(_ dx: Double, _ dy: Double) {
+// MARK: pointer hiding (the private CGS call lets a background process hide it)
+
+var cursorHidden = false
+var hideCount = 0                     // CGDisplayHideCursor calls not yet balanced by a show
+var lastHide = Date.distantPast
+if hideCursorWhileTouching,
+   let mainSym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGSMainConnectionID"),
+   let setSym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGSSetConnectionProperty") {
+    typealias MainFn = @convention(c) () -> Int32
+    typealias SetFn = @convention(c) (Int32, Int32, CFString, CFTypeRef) -> Int32
+    let cid = unsafeBitCast(mainSym, to: MainFn.self)()
+    _ = unsafeBitCast(setSym, to: SetFn.self)(cid, cid, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
+}
+
+// macOS brings the pointer back on its own at times (another app comes to the front, the
+// pointer crosses a text field or link), and it can no longer tell us whether the pointer is
+// visible. So while a finger is down, hide it again every 0.3 s and remember how many times.
+func hidePointer(force: Bool = false) {
+    guard hideCursorWhileTouching, force || !cursorHidden || Date().timeIntervalSince(lastHide) > 0.3 else { return }
+    CGDisplayHideCursor(CGMainDisplayID())
+    hideCount += 1
+    lastHide = Date()
+    cursorHidden = true
+}
+
+func showPointer() {
+    guard cursorHidden else { return }
+    for _ in 0..<hideCount { CGDisplayShowCursor(CGMainDisplayID()) }
+    hideCount = 0
+    cursorHidden = false
+}
+
+// A real mouse or trackpad moved the pointer away from where touchmouse left it: show it again.
+Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { _ in
+    guard cursorHidden, Date().timeIntervalSince(lastTouchTime) > 0.3,
+          let cur = CGEvent(source: nil)?.location else { return }
+    if hypot(cur.x - lastPosted.x, cur.y - lastPosted.y) > 4 { showPointer() }
+}
+
+// MARK: scrolling with trackpad phases
+
+enum ScrollPhase: Int64 { case none = 0, began = 1, changed = 2, ended = 4 }
+enum MomentumPhase: Int64 { case none = 0, begin = 1, going = 2, end = 3 }
+
+func emitScroll(_ dx: Double, _ dy: Double, phase: ScrollPhase = .changed, momentum: MomentumPhase = .none) {
     let ax = dx * scrollGain + scrollRemainder.x, ay = dy * scrollGain + scrollRemainder.y
     let ix = ax.rounded(.towardZero), iy = ay.rounded(.towardZero)
     scrollRemainder = CGPoint(x: ax - ix, y: ay - iy)
-    if ix != 0 || iy != 0,
-       let e = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
-                       wheel1: Int32(iy), wheel2: Int32(ix), wheel3: 0) {
-        e.post(tap: .cghidEventTap)
-    }
+    let boundary = phase == .began || phase == .ended || momentum == .begin || momentum == .end
+    guard ix != 0 || iy != 0 || boundary,
+          let e = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+                          wheel1: Int32(iy), wheel2: Int32(ix), wheel3: 0) else { return }
+    e.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+    e.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase.rawValue)
+    e.setIntegerValueField(.scrollWheelEventMomentumPhase, value: momentum.rawValue)
+    e.post(tap: .cghidEventTap)
 }
 
-func stopMomentum() { momentumTimer?.invalidate(); momentumTimer = nil }
+func stopMomentum() {
+    guard let t = momentumTimer else { return }
+    t.invalidate()
+    momentumTimer = nil
+    emitScroll(0, 0, phase: .none, momentum: .end)
+}
 
 func startMomentum() {
     stopMomentum()
-    guard hypot(panVelocity.x, panVelocity.y) > 150 else { return }
-    momentumTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { t in
-        panVelocity = CGPoint(x: panVelocity.x * momentumFriction, y: panVelocity.y * momentumFriction)
-        if hypot(panVelocity.x, panVelocity.y) < 20 { t.invalidate(); momentumTimer = nil; return }
-        emitScroll(panVelocity.x / 60, panVelocity.y / 60)
+    guard hypot(scrollVelocity.x, scrollVelocity.y) > 150 else { return }
+    var first = true
+    momentumTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { _ in
+        scrollVelocity = CGPoint(x: scrollVelocity.x * momentumFriction, y: scrollVelocity.y * momentumFriction)
+        if hypot(scrollVelocity.x, scrollVelocity.y) < 20 { stopMomentum(); return }
+        emitScroll(scrollVelocity.x / 60, scrollVelocity.y / 60, phase: .none, momentum: first ? .begin : .going)
+        first = false
     }
 }
 
-func beginPan() {
+func beginScroll(at p: CGPoint) {
     cancelLongPress()
     stopMomentum()
-    mode = .panning
     scrollRemainder = .zero
-    panVelocity = .zero
-    lastPanTime = Date()
-    lastPoint = startPoint
-    post(.mouseMoved, startPoint)         // scroll events go to whatever is under the cursor
+    scrollVelocity = .zero
+    lastScrollTime = Date()
+    post(.mouseMoved, p)                  // scroll events go to whatever is under the pointer
+    emitScroll(0, 0, phase: .began)
 }
 
-func beginScroll(_ fingers: [Contact]) {
-    cancelLongPress()
-    mode = .scrolling
-    scrollCentroid = centroid(fingers)
-    scrollRemainder = .zero
-    post(.mouseMoved, scrollCentroid)     // scroll events go to whatever is under the cursor
-}
-
-func panStep(_ p: CGPoint) {
-    let dx = (p.x - lastPoint.x) * scrollDirection, dy = (p.y - lastPoint.y) * scrollDirection
-    let now = Date(), dt = now.timeIntervalSince(lastPanTime)
+func scrollStep(_ rawDx: Double, _ rawDy: Double) {
+    let dx = rawDx * scrollDirection, dy = rawDy * scrollDirection
+    let now = Date(), dt = now.timeIntervalSince(lastScrollTime)
     if dt > 0.001 {
-        panVelocity = CGPoint(x: 0.6 * dx / dt + 0.4 * panVelocity.x, y: 0.6 * dy / dt + 0.4 * panVelocity.y)
-        lastPanTime = now
+        scrollVelocity = CGPoint(x: 0.6 * dx / dt + 0.4 * scrollVelocity.x, y: 0.6 * dy / dt + 0.4 * scrollVelocity.y)
+        lastScrollTime = now
     }
-    lastPoint = p
     emitScroll(dx, dy)
+}
+
+func endScroll(momentum: Bool = true) {
+    emitScroll(0, 0, phase: .ended)
+    if !momentum || Date().timeIntervalSince(lastScrollTime) > 0.08 { scrollVelocity = .zero }
+    startMomentum()
+}
+
+// MARK: pinch to zoom (private CoreGraphics gesture events, as the trackpad sends them)
+
+func field(_ n: UInt32) -> CGEventField { unsafeBitCast(n, to: CGEventField.self) }
+let gestureEventType: UInt32 = 29        // kCGSEventGesture
+let hidZoom: Int64 = 8, hidGestureStarted: Int64 = 61, hidGestureEnded: Int64 = 62
+
+func gesture(_ hidType: Int64, phase: Int64 = 0, zoom: Double? = nil, at p: CGPoint) {
+    guard let e = CGEvent(source: nil) else { return }
+    e.type = unsafeBitCast(gestureEventType, to: CGEventType.self)
+    e.setIntegerValueField(field(55), value: Int64(gestureEventType))   // kCGSEventTypeField
+    e.setIntegerValueField(field(110), value: hidType)                  // kCGEventGestureHIDType
+    if let z = zoom {
+        e.setDoubleValueField(field(113), value: z)                     // kCGEventGestureZoomValue
+        e.setIntegerValueField(field(132), value: phase)                // kCGEventGesturePhase: 1 began, 2 changed, 4 ended
+    }
+    e.location = p
+    e.post(tap: .cghidEventTap)
+}
+
+func endPinch() {
+    gesture(hidZoom, phase: 4, zoom: 0, at: lastCentroid)
+    gesture(hidGestureEnded, at: lastCentroid)
+}
+
+// MARK: gesture state machine
+
+func beginMulti(_ fingers: [Contact]) {
+    cancelLongPress()
+    if fingers.count >= 3 {
+        swipeStart = centroid(fingers)
+        swipeFingers = fingers.count
+        swipeFired = false
+        mode = .swiping
+    } else {
+        twoStartTime = Date()
+        twoStartCentroid = centroid(fingers)
+        twoStartSpread = spread(fingers)
+        lastCentroid = twoStartCentroid
+        lastSpread = twoStartSpread
+        post(.mouseMoved, twoStartCentroid)   // scrolls and zooms go to whatever is under the pointer
+        mode = .twoFinger
+    }
+}
+
+func swipeStep(_ fingers: [Contact]) {
+    guard !swipeFired else { return }
+    let c = centroid(fingers)
+    if fingers.count != swipeFingers {        // a finger landed or lifted: the centroid jumped
+        swipeStart = c
+        swipeFingers = fingers.count
+        return
+    }
+    let dx = c.x - swipeStart.x, dy = c.y - swipeStart.y
+    guard max(abs(dx), abs(dy)) > swipeThreshold else { return }
+    swipeFired = true
+    // Control + arrow: the system shortcuts for Mission Control, App Exposé and switching desktops.
+    let key: CGKeyCode = abs(dx) > abs(dy) ? (dx < 0 ? 124 : 123) : (dy < 0 ? 126 : 125)
+    pressKey(key, flags: [.maskControl, .maskSecondaryFn, .maskNumericPad])
 }
 
 func update() {
     let down = contacts.filter { $0.value.tip }
     let fingers = down.map(\.value)
-    if !fingers.isEmpty { stopMomentum() }
+    if !fingers.isEmpty {
+        stopMomentum()
+        if mode == .idle, let cur = CGEvent(source: nil)?.location { lastPosted = cur }
+        lastTouchTime = Date()
+        hidePointer()
+    } else if cursorHidden {
+        // A tap brings an app to the front just after the finger lifts, which can show the pointer.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { if cursorHidden { hidePointer(force: true) } }
+    }
 
     switch mode {
     case .idle:
         if fingers.count >= 2 {
-            beginScroll(fingers)
+            beginMulti(fingers)
         } else if let (key, c) = down.first {
             primaryKey = key
             startPoint = point(c)
@@ -174,7 +324,7 @@ func update() {
         }
     case .pending:
         if fingers.count >= 2 {
-            beginScroll(fingers)
+            beginMulti(fingers)
         } else if fingers.isEmpty {
             cancelLongPress()
             let p = startPoint
@@ -193,13 +343,16 @@ func update() {
             let p = point(c)
             if hypot(p.x - startPoint.x, p.y - startPoint.y) > dragThreshold {
                 clickCount = 1
-                beginPan()
-                panStep(p)
+                beginScroll(at: startPoint)
+                mode = .panning
+                lastPoint = startPoint
+                scrollStep(p.x - lastPoint.x, p.y - lastPoint.y)
+                lastPoint = p
             }
         }
     case .held:
         if fingers.count >= 2 {
-            beginScroll(fingers)
+            beginMulti(fingers)
         } else if fingers.isEmpty {
             post(.rightMouseDown, startPoint, button: .right)
             post(.rightMouseUp, startPoint, button: .right)
@@ -216,12 +369,14 @@ func update() {
         }
     case .panning:
         if fingers.count >= 2 {
-            beginScroll(fingers)
+            endScroll(momentum: false)
+            beginMulti(fingers)
         } else if let c = contacts[primaryKey], c.tip {
-            panStep(point(c))
+            let p = point(c)
+            scrollStep(p.x - lastPoint.x, p.y - lastPoint.y)
+            lastPoint = p
         } else {
-            if Date().timeIntervalSince(lastPanTime) > 0.08 { panVelocity = .zero }
-            startMomentum()
+            endScroll()
             mode = fingers.isEmpty ? .idle : .consumed
         }
     case .dragging:
@@ -232,14 +387,56 @@ func update() {
             post(.leftMouseUp, lastPoint)
             mode = fingers.isEmpty ? .idle : .consumed
         }
-    case .scrolling:
-        if fingers.count >= 2 {
-            let c = centroid(fingers)
-            emitScroll((c.x - scrollCentroid.x) * scrollDirection, (c.y - scrollCentroid.y) * scrollDirection)
-            scrollCentroid = c
+    case .twoFinger:
+        if fingers.count >= 3 {
+            beginMulti(fingers)
+        } else if fingers.count < 2 {
+            if Date().timeIntervalSince(twoStartTime) < twoFingerTapTime {
+                post(.rightMouseDown, twoStartCentroid, button: .right)
+                post(.rightMouseUp, twoStartCentroid, button: .right)
+            }
+            mode = fingers.isEmpty ? .idle : .consumed
         } else {
+            let c = centroid(fingers), s = spread(fingers)
+            let moved = hypot(c.x - twoStartCentroid.x, c.y - twoStartCentroid.y)
+            let grew = abs(s - twoStartSpread)
+            if grew > pinchThreshold && grew > moved && twoStartSpread > 1 {
+                gesture(hidGestureStarted, at: c)
+                gesture(hidZoom, phase: 1, zoom: s / twoStartSpread - 1, at: c)
+                lastCentroid = c
+                lastSpread = s
+                mode = .pinching
+            } else if moved > dragThreshold {
+                beginScroll(at: twoStartCentroid)
+                scrollStep(c.x - twoStartCentroid.x, c.y - twoStartCentroid.y)
+                lastCentroid = c
+                mode = .scrolling
+            }
+        }
+    case .scrolling:
+        if fingers.count >= 3 {
+            endScroll(momentum: false)
+            beginMulti(fingers)
+        } else if fingers.count == 2 {
+            let c = centroid(fingers)
+            scrollStep(c.x - lastCentroid.x, c.y - lastCentroid.y)
+            lastCentroid = c
+        } else {
+            endScroll()
             mode = fingers.isEmpty ? .idle : .consumed
         }
+    case .pinching:
+        if fingers.count == 2 {
+            let c = centroid(fingers), s = spread(fingers)
+            if lastSpread > 1, s != lastSpread { gesture(hidZoom, phase: 2, zoom: s / lastSpread - 1, at: c) }
+            lastCentroid = c
+            lastSpread = s
+        } else {
+            endPinch()
+            mode = fingers.isEmpty ? .idle : .consumed
+        }
+    case .swiping:
+        if fingers.isEmpty { mode = .idle } else if fingers.count >= 3 { swipeStep(fingers) }
     case .consumed:
         if fingers.isEmpty { mode = .idle }
     }

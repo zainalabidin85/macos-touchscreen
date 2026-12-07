@@ -3,7 +3,9 @@
 Make a touchscreen monitor work on macOS when it does nothing out of the box.
 
 macOS has no touch input pipeline for external HID touchscreens. This small Swift tool
-reads the touch controller directly and turns touches into mouse events.
+reads the touch controller directly and turns touches into the events a trackpad sends:
+clicks, scrolls with native momentum and edge bounce, pinch to zoom, and Mission Control
+swipes, so the screen feels close to a touchscreen Mac.
 
 Developed and tested on an LG monitor with an **LGD AIT Touch Controller** (Melfas,
 USB `1fd2:6103`) on an Apple Silicon Mac mini running macOS 26. There are no IDs to
@@ -16,19 +18,31 @@ use the standard Windows touch HID layout should work too; see [Other monitors](
 |---|---|
 | Tap | Click |
 | Two quick taps | Double-click |
-| Drag one finger | Scroll, like a phone; a quick flick keeps coasting (`--invert-scroll` reverses the direction) |
+| Drag one finger | Scroll, like a phone; a quick flick keeps coasting, and pages bounce at the edges (`--invert-scroll` reverses the direction) |
 | Hold one finger still for 0.6 s, then move | Click-and-drag (select text, move windows) |
 | Hold one finger still for 0.6 s, then lift | Right-click |
-| Drag two fingers | Scroll (same as one finger) |
+| Tap with two fingers | Right-click |
+| Drag two fingers | Scroll; swipe sideways to go back/forward in browsers |
+| Pinch two fingers | Zoom (Maps, Preview, Photos, Safari) |
+| Swipe three fingers up | Mission Control |
+| Swipe three fingers down | App Exposé (windows of the current app) |
+| Swipe three fingers left / right | Switch desktop (Space) |
 
-No pinch, rotate or other multi-touch gestures.
+The pointer hides while you touch and comes back as soon as you move a real mouse or
+trackpad (`--show-cursor` keeps it visible).
+
+Three-finger swipes use the Control + arrow shortcuts, so they must be enabled in
+**System Settings > Keyboard > Keyboard Shortcuts > Mission Control**.
+Pinch-to-zoom and pointer hiding use undocumented macOS interfaces; if a future macOS
+update breaks them, the other gestures keep working. There is no rotate gesture, and apps
+never see real multi-touch: they get mouse, scroll and zoom events.
 
 
 ## Install
 
 ### From a release (no Xcode needed)
 
-1. Download `touchmouse-v1.2.0-macos.zip` from the
+1. Download `touchmouse-v1.3.0-macos.zip` from the
    [Releases page](https://github.com/zainalabidin85/macos-touchscreen/releases) and unzip it.
    It is a universal binary for Apple Silicon and Intel Macs, macOS 13 or later.
 2. In Terminal, run the installer from the unzipped folder:
@@ -59,7 +73,7 @@ swiftc -O touchmouse.swift -o touchmouse
 ./touchmouse
 ```
 
-`./package.sh 1.2.0` builds the universal release zip into `dist/`.
+`./package.sh 1.3.0` builds the universal release zip into `dist/`.
 
 ### Options
 
@@ -68,6 +82,7 @@ touchmouse --displays          list displays and their indexes
 touchmouse --display N         map touches to display N (default: main display)
 touchmouse --invert-scroll     reverse scroll direction
 touchmouse --scroll-speed X    scroll speed relative to finger movement (default 0.5)
+touchmouse --show-cursor       keep the pointer visible while touching
 touchmouse --probe             print raw HID values while you touch (for debugging)
 ```
 
