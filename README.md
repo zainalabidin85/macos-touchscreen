@@ -31,6 +31,11 @@ use the standard Windows touch HID layout should work too; see [Other monitors](
 The pointer hides while you touch and comes back as soon as you move a real mouse or
 trackpad (`--show-cursor` keeps it visible).
 
+When you hold a finger still, a small glass disc with a ring of light appears under it. The ring
+fills during the 0.6 s hold, pulses when lifting will right-click, and bursts outward when
+the right-click fires. Quick taps never show it. On macOS 26 and later the disc is Liquid
+Glass; on older versions it is a frosted blur. `--no-hold-ring` turns it off.
+
 Three-finger swipes use the Control + arrow shortcuts, so they must be enabled in
 **System Settings > Keyboard > Keyboard Shortcuts > Mission Control**.
 Pinch-to-zoom and pointer hiding use undocumented macOS interfaces; if a future macOS
@@ -42,7 +47,7 @@ never see real multi-touch: they get mouse, scroll and zoom events.
 
 ### From a release (no Xcode needed)
 
-1. Download `touchmouse-v1.3.1-macos.zip` from the
+1. Download `touchmouse-v1.4.0-macos.zip` from the
    [Releases page](https://github.com/zainalabidin85/macos-touchscreen/releases) and unzip it.
    It is a universal binary for Apple Silicon and Intel Macs, macOS 13 or later.
 2. In Terminal, run the installer from the unzipped folder:
@@ -73,7 +78,7 @@ swiftc -O touchmouse.swift -o touchmouse
 ./touchmouse
 ```
 
-`./package.sh 1.3.1` builds the universal release zip into `dist/`.
+`./package.sh 1.4.0` builds the universal release zip into `dist/`.
 
 ### Options
 
@@ -83,6 +88,7 @@ touchmouse --display N         map touches to display N (default: main display)
 touchmouse --invert-scroll     reverse scroll direction
 touchmouse --scroll-speed X    scroll speed relative to finger movement (default 1.0)
 touchmouse --show-cursor       keep the pointer visible while touching
+touchmouse --no-hold-ring      don't show the ring under a held finger
 touchmouse --probe             print raw HID values while you touch (for debugging)
 ```
 

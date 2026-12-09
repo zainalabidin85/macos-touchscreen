@@ -3,12 +3,13 @@
 //
 //   touchmouse --displays           list displays and their indexes
 //   touchmouse --probe              print raw HID element values while you touch
-//   touchmouse [--display N] [--invert-scroll] [--scroll-speed X] [--show-cursor]
+//   touchmouse [--display N] [--invert-scroll] [--scroll-speed X] [--show-cursor] [--no-hold-ring]
 //       tap = click, double-tap = double-click, drag = scroll, hold then drag = drag,
 //       hold = right-click, two-finger tap = right-click, two-finger drag = scroll,
 //       pinch = zoom, three-finger swipe = Mission Control / App Exposé / switch desktop.
 //       The pointer hides while you touch and comes back when the mouse moves
-//       (--show-cursor keeps it visible).
+//       (--show-cursor keeps it visible). A ring fills around a held finger
+//       (--no-hold-ring turns it off).
 //
 // Needs Input Monitoring + Accessibility permission for the app running it (Terminal).
 
@@ -130,7 +131,188 @@ func spread(_ fingers: [Contact]) -> Double {
     return fingers.map(point).map { hypot($0.x - c.x, $0.y - c.y) }.reduce(0, +) / Double(fingers.count)
 }
 
-func cancelLongPress() { longPressTimer?.invalidate(); longPressTimer = nil }
+// MARK: press-and-hold ring
+// A glass disc appears under a held finger and a ring of light fills around it, pulses
+// when the hold counts as a right-click, and bursts outward when the right-click fires.
+// macOS 26 and later get Liquid Glass; older versions a frosted-blur disc.
+// --no-hold-ring turns it off.
+
+let showHoldRing = !args.contains("--no-hold-ring")
+let ringAppearDelay = 0.15        // seconds; quick taps never show the ring
+let ringDiameter: CGFloat = 62    // the ring of light, big enough to show around a fingertip
+let glassDiameter: CGFloat = 76   // the glass disc behind it
+let ringWindowSize: CGFloat = 140 // room for the burst
+
+final class HoldRing {
+    let window: NSWindow
+    var container: CALayer { stage.layer! }   // scaled and faded as one, glass included
+    let stage: NSView
+    let track = CAShapeLayer()
+    let arc = CAShapeLayer()
+    var appearTimer: Timer?
+    var generation = 0            // stale fade-outs must not hide a newer ring
+
+    init() {
+        let frame = NSRect(x: 0, y: 0, width: ringWindowSize, height: ringWindowSize)
+        window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = false
+        window.ignoresMouseEvents = true
+        window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.overlayWindow)))
+        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        let root = NSView(frame: frame)
+        root.wantsLayer = true
+        window.contentView = root
+        stage = NSView(frame: frame)
+        stage.wantsLayer = true
+        root.addSubview(stage)
+        // Scale about the centre, not AppKit's default bottom-left corner.
+        stage.layer!.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        stage.layer!.position = CGPoint(x: frame.midX, y: frame.midY)
+
+        let disc = NSRect(x: frame.midX - glassDiameter / 2, y: frame.midY - glassDiameter / 2,
+                          width: glassDiameter, height: glassDiameter)
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: disc)
+            glass.style = .clear
+            glass.cornerRadius = glassDiameter / 2
+            stage.addSubview(glass)
+        } else {
+            let blur = NSVisualEffectView(frame: disc)
+            blur.material = .hudWindow
+            blur.blendingMode = .behindWindow
+            blur.state = .active
+            blur.wantsLayer = true
+            blur.layer?.cornerRadius = glassDiameter / 2
+            blur.layer?.masksToBounds = true
+            stage.addSubview(blur)
+        }
+
+        let ringView = NSView(frame: frame)
+        ringView.wantsLayer = true
+        stage.addSubview(ringView)
+        let c = CGPoint(x: frame.midX, y: frame.midY), r = ringDiameter / 2
+        let path = CGMutablePath()   // starts at 12 o'clock and runs clockwise
+        path.addArc(center: c, radius: r, startAngle: .pi / 2, endAngle: .pi / 2 - 2 * .pi, clockwise: true)
+        for l in [track, arc] {
+            l.frame = frame
+            l.path = path
+            l.fillColor = nil
+            l.lineCap = .round
+            ringView.layer?.addSublayer(l)
+        }
+        track.lineWidth = 4
+        track.strokeColor = NSColor.white.withAlphaComponent(0.22).cgColor
+        arc.lineWidth = 4
+        arc.strokeColor = NSColor.white.withAlphaComponent(0.95).cgColor
+        arc.shadowColor = NSColor.white.cgColor   // a soft glow, like light caught in the glass
+        arc.shadowOpacity = 0.9
+        arc.shadowRadius = 4
+        arc.shadowOffset = .zero
+    }
+
+    func now(_ body: () -> Void) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        body()
+        CATransaction.commit()
+    }
+
+    // p is in CoreGraphics global coordinates (origin top-left of the main display).
+    func begin(at p: CGPoint, holdTime: Double) {
+        guard showHoldRing else { return }
+        appearTimer?.invalidate()
+        generation += 1
+        appearTimer = Timer.scheduledTimer(withTimeInterval: ringAppearDelay, repeats: false) { [self] _ in
+            appearTimer = nil
+            let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+            window.setFrameOrigin(NSPoint(x: p.x - ringWindowSize / 2, y: primaryHeight - p.y - ringWindowSize / 2))
+            now {
+                container.removeAllAnimations()
+                arc.removeAllAnimations()
+                container.opacity = 1
+                container.transform = CATransform3DIdentity
+                arc.strokeEnd = 1
+            }
+            window.orderFrontRegardless()
+
+            CATransaction.begin()
+            let fill = CABasicAnimation(keyPath: "strokeEnd")
+            fill.fromValue = 0
+            fill.toValue = 1
+            fill.duration = max(holdTime - ringAppearDelay, 0.05)
+            arc.add(fill, forKey: "fill")
+            let fadeIn = CABasicAnimation(keyPath: "opacity")
+            fadeIn.fromValue = 0
+            fadeIn.toValue = 1
+            fadeIn.duration = 0.1
+            let grow = CABasicAnimation(keyPath: "transform.scale")
+            grow.fromValue = 0.7
+            grow.toValue = 1
+            grow.duration = 0.15
+            grow.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            container.add(fadeIn, forKey: "fadeIn")
+            container.add(grow, forKey: "grow")
+            CATransaction.commit()
+        }
+    }
+
+    // The hold now counts: a short pulse says "lift for right-click".
+    func complete() {
+        guard showHoldRing, window.isVisible else { return }
+        let pulse = CAKeyframeAnimation(keyPath: "transform.scale")
+        pulse.values = [1, 1.15, 1]
+        pulse.keyTimes = [0, 0.4, 1]
+        pulse.duration = 0.22
+        pulse.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        container.add(pulse, forKey: "pulse")
+    }
+
+    // The right-click fired: burst outward and fade.
+    func fire() { finish(scale: 1.6, duration: 0.25) }
+
+    // The finger lifted early, moved, or another finger landed: just fade.
+    func cancel() {
+        appearTimer?.invalidate()
+        appearTimer = nil
+        finish(scale: 0.85, duration: 0.12)
+    }
+
+    func finish(scale: CGFloat, duration: Double) {
+        guard showHoldRing, window.isVisible else { return }
+        let gen = generation
+        now {
+            container.opacity = 0
+            container.transform = CATransform3DMakeScale(scale, scale, 1)
+        }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 1
+        fade.toValue = 0
+        let size = CABasicAnimation(keyPath: "transform.scale")
+        size.fromValue = 1
+        size.toValue = scale
+        for a in [fade, size] {
+            a.duration = duration
+            a.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        }
+        container.add(fade, forKey: "fadeOut")
+        container.add(size, forKey: "burst")
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.05) { [self] in
+            if generation == gen { window.orderOut(nil) }
+        }
+    }
+}
+
+// An accessory app may put windows on screen without a Dock icon or menu bar.
+NSApplication.shared.setActivationPolicy(.accessory)
+let holdRing = HoldRing()
+
+func cancelLongPress() {
+    if longPressTimer != nil { holdRing.cancel() }
+    longPressTimer?.invalidate()
+    longPressTimer = nil
+}
 
 // MARK: pointer hiding (the private CGS call lets a background process hide it)
 
@@ -317,9 +499,12 @@ func update() {
             startPoint = point(c)
             lastPoint = startPoint
             mode = .pending
+            holdRing.begin(at: startPoint, holdTime: longPressDelay)
             longPressTimer = Timer.scheduledTimer(withTimeInterval: longPressDelay, repeats: false) { _ in
+                longPressTimer = nil
                 guard mode == .pending else { return }
                 mode = .held
+                holdRing.complete()
             }
         }
     case .pending:
@@ -352,14 +537,17 @@ func update() {
         }
     case .held:
         if fingers.count >= 2 {
+            holdRing.cancel()
             beginMulti(fingers)
         } else if fingers.isEmpty {
+            holdRing.fire()
             post(.rightMouseDown, startPoint, button: .right)
             post(.rightMouseUp, startPoint, button: .right)
             mode = .idle
         } else if let c = contacts[primaryKey], c.tip {
             let p = point(c)
             if hypot(p.x - startPoint.x, p.y - startPoint.y) > dragThreshold {
+                holdRing.cancel()
                 clickCount = 1
                 post(.leftMouseDown, startPoint)
                 post(.leftMouseDragged, p)
