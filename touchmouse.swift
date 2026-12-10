@@ -3,13 +3,14 @@
 //
 //   touchmouse --displays           list displays and their indexes
 //   touchmouse --probe              print raw HID element values while you touch
-//   touchmouse [--display N] [--invert-scroll] [--scroll-speed X] [--show-cursor] [--no-hold-ring]
+//   touchmouse [--display N] [--invert-scroll] [--scroll-speed X] [--glide S] [--show-cursor] [--no-hold-ring]
 //       tap = click, double-tap = double-click, drag = scroll, hold then drag = drag,
 //       hold = right-click, two-finger tap = right-click, two-finger drag = scroll,
 //       pinch = zoom, three-finger swipe = Mission Control / App Exposé / switch desktop.
 //       The pointer hides while you touch and comes back when the mouse moves
 //       (--show-cursor keeps it visible). A ring fills around a held finger
-//       (--no-hold-ring turns it off).
+//       (--no-hold-ring turns it off). --glide S sets how long a flick coasts
+//       (seconds for the speed to fall to about a third; default 0.65).
 //
 // Needs Input Monitoring + Accessibility permission for the app running it (Terminal).
 
@@ -75,7 +76,9 @@ var lastTapPoint = CGPoint.zero
 var clickCount: Int64 = 1
 var longPressTimer: Timer?
 var scrollRemainder = CGPoint.zero
-var scrollVelocity = CGPoint.zero     // points/second, smoothed
+var scrollVelocity = CGPoint.zero     // points/second, measured when the finger lifts
+var scrollHistory: [(t: Date, p: CGPoint)] = []   // recent scroll positions, for the flick speed
+var scrollTotal = CGPoint.zero
 var lastScrollTime = Date()
 var momentumTimer: Timer?
 var twoStartTime = Date(), twoStartCentroid = CGPoint.zero, twoStartSpread = 0.0
@@ -84,7 +87,11 @@ var swipeStart = CGPoint.zero, swipeFingers = 0, swipeFired = false
 
 let dragThreshold = 12.0          // points a finger may wander before a tap becomes a drag
 let longPressDelay = 0.6          // seconds
-let momentumFriction = 0.95       // velocity kept per 1/60s frame after a flick
+let glideTime: Double = {         // --glide S: momentum time constant in seconds
+    if let i = args.firstIndex(of: "--glide"), i + 1 < args.count, let v = Double(args[i + 1]), v > 0 { return v }
+    return 0.65
+}()
+let flickWindow = 0.08            // seconds of movement before lift-off that set the flick speed
 let pinchThreshold = 15.0         // change in finger spread (points) that makes two fingers a pinch
 let swipeThreshold = 80.0         // points three fingers must travel to trigger a swipe
 let twoFingerTapTime = 0.35       // seconds
@@ -167,9 +174,7 @@ final class HoldRing {
         stage = NSView(frame: frame)
         stage.wantsLayer = true
         root.addSubview(stage)
-        // Scale about the centre, not AppKit's default bottom-left corner.
-        stage.layer!.anchorPoint = CGPoint(x: 0.5, y: 0.5)
-        stage.layer!.position = CGPoint(x: frame.midX, y: frame.midY)
+        centreAnchor()
 
         let disc = NSRect(x: frame.midX - glassDiameter / 2, y: frame.midY - glassDiameter / 2,
                           width: glassDiameter, height: glassDiameter)
@@ -212,6 +217,23 @@ final class HoldRing {
         arc.shadowOffset = .zero
     }
 
+    // AppKit's screen list is never refreshed here (no NSApplication event loop), so after
+    // sleep or a display change its idea of the screen can be stale and the ring lands in
+    // the wrong place. Use the window server's live main-display height instead.
+    func place(centredOn p: CGPoint) {
+        let primaryHeight = CGDisplayBounds(CGMainDisplayID()).height
+        window.setFrameOrigin(NSPoint(x: p.x - ringWindowSize / 2, y: primaryHeight - p.y - ringWindowSize / 2))
+    }
+
+    // Scale about the centre, not the bottom-left corner. AppKit resets a view's layer
+    // geometry when the window is shown, so this is applied again before each animation.
+    func centreAnchor() {
+        now {
+            stage.layer!.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+            stage.layer!.position = CGPoint(x: stage.bounds.midX, y: stage.bounds.midY)
+        }
+    }
+
     func now(_ body: () -> Void) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -226,8 +248,7 @@ final class HoldRing {
         generation += 1
         appearTimer = Timer.scheduledTimer(withTimeInterval: ringAppearDelay, repeats: false) { [self] _ in
             appearTimer = nil
-            let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
-            window.setFrameOrigin(NSPoint(x: p.x - ringWindowSize / 2, y: primaryHeight - p.y - ringWindowSize / 2))
+            place(centredOn: p)
             now {
                 container.removeAllAnimations()
                 arc.removeAllAnimations()
@@ -236,6 +257,7 @@ final class HoldRing {
                 arc.strokeEnd = 1
             }
             window.orderFrontRegardless()
+            centreAnchor()
 
             CATransaction.begin()
             let fill = CABasicAnimation(keyPath: "strokeEnd")
@@ -266,6 +288,7 @@ final class HoldRing {
         pulse.keyTimes = [0, 0.4, 1]
         pulse.duration = 0.22
         pulse.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        centreAnchor()
         container.add(pulse, forKey: "pulse")
     }
 
@@ -282,6 +305,7 @@ final class HoldRing {
     func finish(scale: CGFloat, duration: Double) {
         guard showHoldRing, window.isVisible else { return }
         let gen = generation
+        centreAnchor()
         now {
             container.opacity = 0
             container.transform = CATransform3DMakeScale(scale, scale, 1)
@@ -383,10 +407,18 @@ func startMomentum() {
     stopMomentum()
     guard hypot(scrollVelocity.x, scrollVelocity.y) > 150 else { return }
     var first = true
-    momentumTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { _ in
-        scrollVelocity = CGPoint(x: scrollVelocity.x * momentumFriction, y: scrollVelocity.y * momentumFriction)
-        if hypot(scrollVelocity.x, scrollVelocity.y) < 20 { stopMomentum(); return }
-        emitScroll(scrollVelocity.x / 60, scrollVelocity.y / 60, phase: .none, momentum: first ? .begin : .going)
+    var last = Date()
+    momentumTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 120, repeats: true) { _ in
+        // Decay by elapsed time, so a late timer tick does not shorten the glide.
+        let now = Date(), dt = min(now.timeIntervalSince(last), 0.05)
+        last = now
+        let k = exp(-dt / glideTime)
+        // Distance covered this tick is the integral of the decaying speed.
+        let move = glideTime * (1 - k)
+        let step = CGPoint(x: scrollVelocity.x * move, y: scrollVelocity.y * move)
+        scrollVelocity = CGPoint(x: scrollVelocity.x * k, y: scrollVelocity.y * k)
+        if hypot(scrollVelocity.x, scrollVelocity.y) < 15 { stopMomentum(); return }
+        emitScroll(step.x, step.y, phase: .none, momentum: first ? .begin : .going)
         first = false
     }
 }
@@ -397,23 +429,36 @@ func beginScroll(at p: CGPoint) {
     scrollRemainder = .zero
     scrollVelocity = .zero
     lastScrollTime = Date()
+    scrollTotal = .zero
+    scrollHistory = [(lastScrollTime, .zero)]
     post(.mouseMoved, p)                  // scroll events go to whatever is under the pointer
     emitScroll(0, 0, phase: .began)
 }
 
 func scrollStep(_ rawDx: Double, _ rawDy: Double) {
     let dx = rawDx * scrollDirection, dy = rawDy * scrollDirection
-    let now = Date(), dt = now.timeIntervalSince(lastScrollTime)
-    if dt > 0.001 {
-        scrollVelocity = CGPoint(x: 0.6 * dx / dt + 0.4 * scrollVelocity.x, y: 0.6 * dy / dt + 0.4 * scrollVelocity.y)
-        lastScrollTime = now
-    }
+    let now = Date()
+    lastScrollTime = now
+    scrollTotal = CGPoint(x: scrollTotal.x + dx, y: scrollTotal.y + dy)
+    scrollHistory.append((now, scrollTotal))
+    scrollHistory.removeAll { now.timeIntervalSince($0.t) > 0.25 }
     emitScroll(dx, dy)
+}
+
+// Speed over the last flickWindow seconds of movement, not just the final report: a finger
+// slows as it lifts, and one jittery report must not set the whole glide.
+func flickVelocity() -> CGPoint {
+    let now = Date()
+    guard let newest = scrollHistory.last, now.timeIntervalSince(newest.t) < flickWindow else { return .zero }
+    let oldest = scrollHistory.first { newest.t.timeIntervalSince($0.t) <= flickWindow } ?? newest
+    let dt = newest.t.timeIntervalSince(oldest.t)
+    guard dt > 0.015 else { return .zero }
+    return CGPoint(x: (newest.p.x - oldest.p.x) / dt, y: (newest.p.y - oldest.p.y) / dt)
 }
 
 func endScroll(momentum: Bool = true) {
     emitScroll(0, 0, phase: .ended)
-    if !momentum || Date().timeIntervalSince(lastScrollTime) > 0.08 { scrollVelocity = .zero }
+    scrollVelocity = momentum ? flickVelocity() : .zero
     startMomentum()
 }
 
@@ -707,7 +752,11 @@ let deviceRemoved: IOHIDDeviceCallback = { _, _, _, device in
 }
 NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in
     // The monitor may have dropped its mode while asleep.
-    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { touchDevices.forEach(enableTouchMode) }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+        touchDevices.forEach(enableTouchMode)
+        // Logged so a misplaced hold ring after wake can be traced to stale screen info.
+        print("Woke: screens \(NSScreen.screens.map(\.frame)), main display \(CGDisplayBounds(CGMainDisplayID()))")
+    }
 }
 IOHIDManagerRegisterDeviceMatchingCallback(manager, deviceAdded, nil)
 IOHIDManagerRegisterDeviceRemovalCallback(manager, deviceRemoved, nil)
@@ -724,4 +773,6 @@ if !probe && !AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnr
 if (IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> ?? []).isEmpty { print("No touchscreen found yet; waiting for one to be connected...") }
 print(probe ? "Probing touch input. Touch the screen (Ctrl-C to stop)..."
             : "Running on display [\(displayIndex)]. Ctrl-C to stop.")
-CFRunLoopRun()
+// NSApplication's loop (not a bare CFRunLoopRun) keeps AppKit's screen list current after
+// sleep and display changes, which the hold ring's window placement relies on.
+NSApplication.shared.run()

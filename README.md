@@ -47,7 +47,7 @@ never see real multi-touch: they get mouse, scroll and zoom events.
 
 ### From a release (no Xcode needed)
 
-1. Download `touchmouse-v1.4.0-macos.zip` from the
+1. Download `touchmouse-v1.4.1-macos.zip` from the
    [Releases page](https://github.com/zainalabidin85/macos-touchscreen/releases) and unzip it.
    It is a universal binary for Apple Silicon and Intel Macs, macOS 13 or later.
 2. In Terminal, run the installer from the unzipped folder:
@@ -87,6 +87,7 @@ touchmouse --displays          list displays and their indexes
 touchmouse --display N         map touches to display N (default: main display)
 touchmouse --invert-scroll     reverse scroll direction
 touchmouse --scroll-speed X    scroll speed relative to finger movement (default 1.0)
+touchmouse --glide S           how long a flick coasts, in seconds (default 0.65; larger = longer)
 touchmouse --show-cursor       keep the pointer visible while touching
 touchmouse --no-hold-ring      don't show the ring under a held finger
 touchmouse --probe             print raw HID values while you touch (for debugging)
