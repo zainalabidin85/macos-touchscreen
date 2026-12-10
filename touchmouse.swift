@@ -12,14 +12,41 @@
 //       (--no-hold-ring turns it off). --glide S sets how long a flick coasts
 //       (seconds for the speed to fall to about a third; default 0.65).
 //
-// Needs Input Monitoring + Accessibility permission for the app running it (Terminal).
+// As touchmouse.app it lives in the menu bar, with a Settings window for the options above
+// and for the two permissions it needs: Input Monitoring and Accessibility.
+// Run from Terminal, the options override the saved settings for that run.
 
 import Cocoa
 import IOKit.hid
+import ServiceManagement
 
-setvbuf(stdout, nil, _IONBF, 0)
+let touchmouseVersion = "1.5.0"
 let args = CommandLine.arguments
 let probe = args.contains("--probe")
+let isApp = Bundle.main.bundlePath.hasSuffix(".app") && !probe && !args.contains("--displays")
+if isApp {   // no terminal to print to: keep a log where Console.app finds it
+    let logs = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs")
+    try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+    freopen(logs.appendingPathComponent("touchmouse.log").path, "a", stdout)
+}
+setvbuf(stdout, nil, _IONBF, 0)
+
+// MARK: settings (saved by the Settings window; command-line options win for one run)
+
+let defaults = UserDefaults.standard
+func argValue(_ name: String) -> Double? {
+    guard let i = args.firstIndex(of: name), i + 1 < args.count, let v = Double(args[i + 1]), v > 0 else { return nil }
+    return v
+}
+func savedDouble(_ key: String, _ fallback: Double) -> Double { defaults.object(forKey: key) as? Double ?? fallback }
+func savedBool(_ key: String, _ fallback: Bool) -> Bool { defaults.object(forKey: key) as? Bool ?? fallback }
+
+var scrollGain = argValue("--scroll-speed") ?? savedDouble("scrollSpeed", 1.0)   // 1.0 = finger speed
+var glideTime = argValue("--glide") ?? savedDouble("glide", 0.65)                // momentum time constant, s
+var scrollDirection = args.contains("--invert-scroll") || savedBool("invertScroll", false) ? -1.0 : 1.0
+var hideCursorWhileTouching = !args.contains("--show-cursor") && savedBool("hidePointer", true)
+var showHoldRing = !args.contains("--no-hold-ring") && savedBool("holdRing", true)
+var paused = false                    // menu bar: Pause touch
 
 func activeDisplays() -> [CGDirectDisplayID] {
     var ids = [CGDirectDisplayID](repeating: 0, count: 16)
@@ -38,15 +65,13 @@ if args.contains("--displays") {
     exit(0)
 }
 
-var displayIndex = 0
-if let i = args.firstIndex(of: "--display"), i + 1 < args.count, let n = Int(args[i + 1]) {
-    displayIndex = n
-} else if let m = activeDisplays().firstIndex(where: { CGDisplayIsMain($0) != 0 }) {
-    displayIndex = m
-}
-let displays = activeDisplays()
-guard displayIndex < displays.count else {
-    print("no display with index \(displayIndex)"); exit(1)
+// --display N picks a display by index; otherwise touches map to the main display,
+// looked up live so a display change or wake needs no restart.
+let fixedDisplay: Int? = args.firstIndex(of: "--display").flatMap { i in i + 1 < args.count ? Int(args[i + 1]) : nil }
+if let n = fixedDisplay, n >= activeDisplays().count { print("no display with index \(n)"); exit(1) }
+func touchDisplay() -> CGDirectDisplayID {
+    if let n = fixedDisplay { let d = activeDisplays(); if n < d.count { return d[n] } }
+    return CGMainDisplayID()
 }
 
 // Per-finger state, keyed by the finger's HID collection.
@@ -87,23 +112,13 @@ var swipeStart = CGPoint.zero, swipeFingers = 0, swipeFired = false
 
 let dragThreshold = 12.0          // points a finger may wander before a tap becomes a drag
 let longPressDelay = 0.6          // seconds
-let glideTime: Double = {         // --glide S: momentum time constant in seconds
-    if let i = args.firstIndex(of: "--glide"), i + 1 < args.count, let v = Double(args[i + 1]), v > 0 { return v }
-    return 0.65
-}()
 let flickWindow = 0.08            // seconds of movement before lift-off that set the flick speed
 let pinchThreshold = 15.0         // change in finger spread (points) that makes two fingers a pinch
 let swipeThreshold = 80.0         // points three fingers must travel to trigger a swipe
 let twoFingerTapTime = 0.35       // seconds
-let scrollGain: Double = {                 // --scroll-speed X (1.0 = finger speed)
-    if let i = args.firstIndex(of: "--scroll-speed"), i + 1 < args.count, let v = Double(args[i + 1]), v > 0 { return v }
-    return 1.0
-}()
-let scrollDirection = args.contains("--invert-scroll") ? -1.0 : 1.0
-let hideCursorWhileTouching = !args.contains("--show-cursor")
 
 func point(_ c: Contact) -> CGPoint {
-    let b = CGDisplayBounds(displays[displayIndex])
+    let b = CGDisplayBounds(touchDisplay())
     return CGPoint(x: b.origin.x + c.x * b.width, y: b.origin.y + c.y * b.height)
 }
 
@@ -144,7 +159,6 @@ func spread(_ fingers: [Contact]) -> Double {
 // macOS 26 and later get Liquid Glass; older versions a frosted-blur disc.
 // --no-hold-ring turns it off.
 
-let showHoldRing = !args.contains("--no-hold-ring")
 let ringAppearDelay = 0.15        // seconds; quick taps never show the ring
 let ringDiameter: CGFloat = 62    // the ring of light, big enough to show around a fingertip
 let glassDiameter: CGFloat = 76   // the glass disc behind it
@@ -343,8 +357,7 @@ func cancelLongPress() {
 var cursorHidden = false
 var hideCount = 0                     // CGDisplayHideCursor calls not yet balanced by a show
 var lastHide = Date.distantPast
-if hideCursorWhileTouching,
-   let mainSym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGSMainConnectionID"),
+if let mainSym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGSMainConnectionID"),
    let setSym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGSSetConnectionProperty") {
     typealias MainFn = @convention(c) () -> Int32
     typealias SetFn = @convention(c) (Int32, Int32, CFString, CFTypeRef) -> Int32
@@ -689,6 +702,7 @@ let callback: IOHIDValueCallback = { _, _, _, value in
                      page, usage, v, lo, hi, key & 0xffff))
         return
     }
+    if paused { return }
 
     var c = contacts[key] ?? Contact()
     switch (page, usage) {
@@ -709,7 +723,7 @@ let callback: IOHIDValueCallback = { _, _, _, value in
     }
 }
 
-if IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) != kIOHIDAccessTypeGranted {
+if !isApp && IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) != kIOHIDAccessTypeGranted {
     print("Requesting Input Monitoring permission (approve the prompt, then re-run if no events arrive)...")
     IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
 }
@@ -745,10 +759,12 @@ func enableTouchMode(_ device: IOHIDDevice) {
 let deviceAdded: IOHIDDeviceCallback = { _, _, _, device in
     touchDevices.append(device)
     enableTouchMode(device)
+    settings?.refresh()
 }
 let deviceRemoved: IOHIDDeviceCallback = { _, _, _, device in
     touchDevices.removeAll { $0 == device }
     print("\(describe(device)): disconnected.")
+    settings?.refresh()
 }
 NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in
     // The monitor may have dropped its mode while asleep.
@@ -761,18 +777,367 @@ NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNo
 IOHIDManagerRegisterDeviceMatchingCallback(manager, deviceAdded, nil)
 IOHIDManagerRegisterDeviceRemovalCallback(manager, deviceRemoved, nil)
 IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetCurrent(), CFRunLoopMode.defaultMode.rawValue)
-let openResult = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
-guard openResult == kIOReturnSuccess else {
-    print("IOHIDManagerOpen failed (0x\(String(openResult, radix: 16))). Grant Input Monitoring to this terminal in System Settings > Privacy & Security.")
-    exit(1)
+
+// Without Input Monitoring the open fails. The app keeps running and tries again once the
+// permission is granted (the Settings window offers a restart if macOS still refuses).
+var hidOpen = false
+func openHID() {
+    guard !hidOpen else { return }
+    let r = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+    hidOpen = r == kIOReturnSuccess
+    if !hidOpen { print("IOHIDManagerOpen failed (0x\(String(r, radix: 16))): Input Monitoring not granted yet.") }
+}
+openHID()
+if !isApp {
+    guard hidOpen else {
+        print("Grant Input Monitoring to this terminal in System Settings > Privacy & Security.")
+        exit(1)
+    }
+    if !probe && !AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary) {
+        print("Warning: Accessibility permission not granted; clicks will not be posted. Enable it for this terminal in System Settings > Privacy & Security > Accessibility.")
+    }
+    if touchDevices.isEmpty { print("No touchscreen found yet; waiting for one to be connected...") }
+    print(probe ? "Probing touch input. Touch the screen (Ctrl-C to stop)..." : "Running. Ctrl-C to stop.")
 }
 
-if !probe && !AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary) {
-    print("Warning: Accessibility permission not granted; clicks will not be posted. Enable it for this terminal in System Settings > Privacy & Security > Accessibility.")
+// MARK: the app: menu bar item and Settings window
+
+var settings: SettingsWindow?
+
+func accessibilityGranted() -> Bool { AXIsProcessTrusted() }
+func inputMonitoringGranted() -> Bool { IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted }
+func allPermissionsGranted() -> Bool { accessibilityGranted() && inputMonitoringGranted() && hidOpen }
+// macOS lets the app see the touchscreen without Input Monitoring but withholds its touches,
+// and only lifts that for a process started after the permission was granted.
+let inputMonitoringAtLaunch = inputMonitoringGranted()
+
+func openPrivacyPane(_ anchor: String) {
+    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)")!)
 }
-if (IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> ?? []).isEmpty { print("No touchscreen found yet; waiting for one to be connected...") }
-print(probe ? "Probing touch input. Touch the screen (Ctrl-C to stop)..."
-            : "Running on display [\(displayIndex)]. Ctrl-C to stop.")
+
+func relaunch() {
+    let path = Bundle.main.bundlePath.replacingOccurrences(of: "'", with: "'\\''")
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/sh")
+    p.arguments = ["-c", "sleep 0.7; /usr/bin/open '\(path)'"]
+    try? p.run()
+    NSApp.terminate(nil)
+}
+
+func setPaused(_ on: Bool) {
+    paused = on
+    if on {
+        cancelLongPress()
+        stopMomentum()
+        contacts.removeAll()
+        mode = .idle
+        holdRing.cancel()
+        showPointer()
+    }
+}
+
+// Earlier versions installed a command-line touchmouse as a LaunchAgent. Two copies would
+// turn every tap into two clicks, so the app removes that one.
+func removeOldLaunchAgent() {
+    let home = FileManager.default.homeDirectoryForCurrentUser
+    let plist = home.appendingPathComponent("Library/LaunchAgents/com.touchmouse.plist")
+    guard FileManager.default.fileExists(atPath: plist.path) else { return }
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+    p.arguments = ["bootout", "gui/\(getuid())/com.touchmouse"]
+    try? p.run()
+    p.waitUntilExit()
+    try? FileManager.default.removeItem(at: plist)
+    try? FileManager.default.removeItem(at: home.appendingPathComponent("Library/Application Support/touchmouse"))
+    print("Removed the old command-line LaunchAgent com.touchmouse.")
+}
+
+final class SettingsWindow: NSObject, NSWindowDelegate {
+    let window: NSWindow
+    let axStatus = NSTextField(labelWithString: ""), imStatus = NSTextField(labelWithString: "")
+    let axButton = NSButton(), imButton = NSButton()
+    let restartNote = NSTextField(wrappingLabelWithString:
+        "Input Monitoring is now on. macOS applies it after touchmouse restarts.")
+    let restartButton = NSButton(title: "Restart touchmouse", target: nil, action: nil)
+    let deviceLabel = NSTextField(labelWithString: "")
+    let speedLabel = NSTextField(labelWithString: ""), glideLabel = NSTextField(labelWithString: "")
+    let loginBox = NSButton(checkboxWithTitle: "Open touchmouse at login", target: nil, action: nil)
+    var pollTimer: Timer?
+
+    override init() {
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 10),
+                          styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        super.init()
+        window.title = "touchmouse"
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+
+        func separator() -> NSBox {
+            let b = NSBox()
+            b.boxType = .separator
+            return b
+        }
+        func fixed(_ s: String) -> NSTextField {
+            let t = NSTextField(labelWithString: s)
+            t.widthAnchor.constraint(equalToConstant: 46).isActive = true
+            return t
+        }
+        func header(_ s: String) -> NSTextField {
+            let t = NSTextField(labelWithString: s)
+            t.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
+            return t
+        }
+        func note(_ s: String) -> NSTextField {
+            let t = NSTextField(wrappingLabelWithString: s)
+            t.textColor = .secondaryLabelColor
+            t.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+            return t
+        }
+        func row(_ views: [NSView]) -> NSStackView {
+            let r = NSStackView(views: views)
+            r.orientation = .horizontal
+            r.alignment = .firstBaseline
+            r.spacing = 8
+            return r
+        }
+        func check(_ title: String, _ on: Bool, _ action: Selector) -> NSButton {
+            let b = NSButton(checkboxWithTitle: title, target: self, action: action)
+            b.state = on ? .on : .off
+            return b
+        }
+        func slider(_ value: Double, _ lo: Double, _ hi: Double, _ action: Selector) -> NSSlider {
+            let s = NSSlider(value: value, minValue: lo, maxValue: hi, target: self, action: action)
+            s.widthAnchor.constraint(equalToConstant: 220).isActive = true
+            return s
+        }
+        func permissionRow(_ name: String, _ why: String, _ status: NSTextField, _ button: NSButton, _ action: Selector) -> NSView {
+            button.title = "Open Settings…"
+            button.bezelStyle = .rounded
+            button.target = self
+            button.action = action
+            let title = NSTextField(labelWithString: name)
+            title.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .medium)
+            let text = NSStackView(views: [row([title, status]), note(why)])
+            text.orientation = .vertical
+            text.alignment = .leading
+            text.spacing = 2
+            let spacer = NSView()
+            spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            let r = NSStackView(views: [text, spacer, button])
+            r.alignment = .centerY
+            return r
+        }
+
+        loginBox.target = self
+        loginBox.action = #selector(loginChanged)
+        restartButton.target = self
+        restartButton.action = #selector(restart)
+        restartButton.bezelStyle = .rounded
+        restartNote.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+
+        let views: [NSView] = [
+            header("Permissions"),
+            note("Add touchmouse in each list and switch it on. This is only needed once."),
+            permissionRow("Input Monitoring", "Lets touchmouse read the touchscreen.", imStatus, imButton, #selector(openInputMonitoring)),
+            permissionRow("Accessibility", "Lets touchmouse click, scroll and zoom.", axStatus, axButton, #selector(openAccessibility)),
+            restartNote, restartButton,
+            deviceLabel,
+            separator(),
+            header("Scrolling"),
+            row([fixed("Speed"), slider(scrollGain, 0.25, 3, #selector(speedChanged)), speedLabel]),
+            row([fixed("Glide"), slider(glideTime, 0.2, 1.5, #selector(glideChanged)), glideLabel]),
+            note("Speed: how far the page moves for each finger movement (1× follows the finger). Glide: how long a flick keeps coasting."),
+            check("Reverse scroll direction", scrollDirection < 0, #selector(invertChanged)),
+            separator(),
+            header("Touch"),
+            check("Show a ring under a held finger", showHoldRing, #selector(ringChanged)),
+            check("Hide the pointer while touching", hideCursorWhileTouching, #selector(hideChanged)),
+            loginBox,
+            note("touchmouse \(touchmouseVersion) · Hold 0.6 s for right-click; two fingers scroll and pinch; three fingers switch spaces."),
+        ]
+        let stack = NSStackView(views: views)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 10
+        stack.edgeInsets = NSEdgeInsets(top: 20, left: 22, bottom: 20, right: 22)
+        for v in views where v is NSBox || v.className == "NSStackView" {
+            v.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -44).isActive = true
+        }
+        for v in views where (v as? NSTextField)?.cell?.wraps == true {
+            (v as! NSTextField).preferredMaxLayoutWidth = 416
+        }
+        stack.setCustomSpacing(18, after: deviceLabel)
+        window.contentView = stack
+        stack.widthAnchor.constraint(equalToConstant: 460).isActive = true
+        speedChanged(nil)
+        glideChanged(nil)
+        refresh()
+    }
+
+    func show() {
+        refresh()
+        window.center()
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        // Permissions are granted in System Settings: watch for them while the window is open.
+        pollTimer?.invalidate()
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        pollTimer?.invalidate()
+        pollTimer = nil
+    }
+
+    func refresh() {
+        if inputMonitoringGranted() { openHID() }
+        let im = inputMonitoringGranted(), ax = accessibilityGranted()
+        for (label, ok) in [(imStatus, im), (axStatus, ax)] {
+            label.stringValue = ok ? "✓ On" : "Needed"
+            label.textColor = ok ? .systemGreen : .systemOrange
+        }
+        imButton.isHidden = im
+        axButton.isHidden = ax
+        restartNote.isHidden = !im || (inputMonitoringAtLaunch && hidOpen)
+        restartButton.isHidden = restartNote.isHidden
+        let names = Set(touchDevices.map { IOHIDDeviceGetProperty($0, kIOHIDProductKey as CFString) as? String ?? "Touchscreen" })
+        deviceLabel.stringValue = !hidOpen ? "" : names.isEmpty ? "No touchscreen found. Connect its USB cable."
+                                                               : "\(names.sorted().joined(separator: ", ")) connected."
+        deviceLabel.isHidden = deviceLabel.stringValue.isEmpty
+        loginBox.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        statusItem?.button?.appearsDisabled = paused || !allPermissionsGranted()
+    }
+
+    @objc func openInputMonitoring() {
+        IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)      // adds touchmouse to the list
+        openPrivacyPane("Privacy_ListenEvent")
+    }
+    @objc func openAccessibility() {
+        _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): false] as CFDictionary)
+        openPrivacyPane("Privacy_Accessibility")
+    }
+    @objc func restart() { relaunch() }
+
+    @objc func speedChanged(_ s: NSSlider?) {
+        if let s { scrollGain = (s.doubleValue * 4).rounded() / 4; defaults.set(scrollGain, forKey: "scrollSpeed") }
+        speedLabel.stringValue = String(format: "%.2g×", scrollGain)
+    }
+    @objc func glideChanged(_ s: NSSlider?) {
+        if let s { glideTime = (s.doubleValue * 20).rounded() / 20; defaults.set(glideTime, forKey: "glide") }
+        glideLabel.stringValue = String(format: "%.2f s", glideTime)
+    }
+    @objc func invertChanged(_ b: NSButton) {
+        scrollDirection = b.state == .on ? -1 : 1
+        defaults.set(b.state == .on, forKey: "invertScroll")
+    }
+    @objc func ringChanged(_ b: NSButton) {
+        showHoldRing = b.state == .on
+        defaults.set(showHoldRing, forKey: "holdRing")
+    }
+    @objc func hideChanged(_ b: NSButton) {
+        hideCursorWhileTouching = b.state == .on
+        if !hideCursorWhileTouching { showPointer() }
+        defaults.set(hideCursorWhileTouching, forKey: "hidePointer")
+    }
+    @objc func loginChanged(_ b: NSButton) {
+        do {
+            if b.state == .on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+        } catch {
+            print("Login item: \(error.localizedDescription)")
+            b.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        }
+    }
+}
+
+var statusItem: NSStatusItem?
+
+final class MenuController: NSObject, NSMenuDelegate {
+    let menu = NSMenu()
+    let state = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    let pause = NSMenuItem(title: "Pause Touch", action: #selector(togglePause), keyEquivalent: "")
+
+    override init() {
+        super.init()
+        menu.delegate = self
+        menu.addItem(NSMenuItem(title: "touchmouse \(touchmouseVersion)", action: nil, keyEquivalent: ""))
+        menu.addItem(state)
+        menu.addItem(.separator())
+        pause.target = self
+        menu.addItem(pause)
+        let s = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
+        s.target = self
+        menu.addItem(s)
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "Quit touchmouse", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        for i in menu.items where i.action == nil { i.isEnabled = false }
+        menu.autoenablesItems = false
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        state.title = !allPermissionsGranted() ? "Permissions needed: open Settings"
+                    : paused ? "Paused"
+                    : touchDevices.isEmpty ? "No touchscreen connected" : "Touchscreen active"
+        pause.state = paused ? .on : .off
+    }
+
+    @objc func togglePause() {
+        setPaused(!paused)
+        settings?.refresh()
+    }
+    @objc func openSettings() { settings?.show() }
+}
+
+var menuController: MenuController?
+
+// Opening the app from Finder or Spotlight while it runs sends it a reopen: show Settings.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        settings?.show()
+        return false
+    }
+}
+let appDelegate = AppDelegate()
+
+if isApp {
+    // One copy only: a second launch (Finder, Spotlight) just opens the running copy's Settings.
+    let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+        .filter { $0.processIdentifier != getpid() }
+    if let other = others.first {
+        DistributedNotificationCenter.default().postNotificationName(.init("com.touchmouse.showSettings"), object: nil,
+                                                                      deliverImmediately: true)
+        other.activate()
+        exit(0)
+    }
+    DistributedNotificationCenter.default().addObserver(forName: .init("com.touchmouse.showSettings"), object: nil, queue: .main) { _ in
+        settings?.show()
+    }
+    NSApplication.shared.delegate = appDelegate
+    print("touchmouse \(touchmouseVersion) started \(Date())")
+    removeOldLaunchAgent()
+
+    menuController = MenuController()
+    statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    let icon = NSImage(systemSymbolName: "hand.tap", accessibilityDescription: "touchmouse")
+    icon?.isTemplate = true
+    statusItem?.button?.image = icon
+    statusItem?.menu = menuController?.menu
+    // First launch: start at login by default, and show the window that walks through permissions.
+    if !defaults.bool(forKey: "launchedBefore") {
+        defaults.set(true, forKey: "launchedBefore")
+        do { try SMAppService.mainApp.register() } catch { print("Login item: \(error.localizedDescription)") }
+    }
+    settings = SettingsWindow()
+    if !allPermissionsGranted() || !defaults.bool(forKey: "setupShown") {
+        defaults.set(true, forKey: "setupShown")
+        settings?.show()
+    }
+    // A quiet check also notices permissions granted while the window is closed.
+    Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in
+        if inputMonitoringGranted() && !hidOpen { openHID() }
+        statusItem?.button?.appearsDisabled = paused || !allPermissionsGranted()
+    }
+}
+
 // NSApplication's loop (not a bare CFRunLoopRun) keeps AppKit's screen list current after
 // sleep and display changes, which the hold ring's window placement relies on.
 NSApplication.shared.run()

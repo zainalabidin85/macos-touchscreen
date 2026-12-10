@@ -2,7 +2,7 @@
 
 Make a touchscreen monitor work on macOS when it does nothing out of the box.
 
-macOS has no touch input pipeline for external HID touchscreens. This small Swift tool
+macOS has no touch input pipeline for external HID touchscreens. This small menu-bar app
 reads the touch controller directly and turns touches into the events a trackpad sends:
 clicks, scrolls with native momentum and edge bounce, pinch to zoom, and Mission Control
 swipes, so the screen feels close to a touchscreen Mac.
@@ -47,24 +47,44 @@ never see real multi-touch: they get mouse, scroll and zoom events.
 
 ### From a release (no Xcode needed)
 
-1. Download `touchmouse-v1.4.1-macos.zip` from the
-   [Releases page](https://github.com/zainalabidin85/macos-touchscreen/releases) and unzip it.
-   It is a universal binary for Apple Silicon and Intel Macs, macOS 13 or later.
-2. In Terminal, run the installer from the unzipped folder:
-   ```sh
-   ./install.sh
-   ```
-3. Grant permissions (see below), then restart it:
-   ```sh
-   launchctl kickstart -k gui/$(id -u)/com.touchmouse
-   ```
+1. Download `touchmouse-v1.5.0-macos.dmg` from the
+   [Releases page](https://github.com/zainalabidin85/macos-touchscreen/releases), open it and
+   drag **touchmouse** into **Applications**. It runs on Apple Silicon and Intel Macs,
+   macOS 13 or later.
+2. Open **touchmouse** from Applications. The first time, macOS says it can't verify the app
+   (it isn't notarized: there's no paid Apple Developer account behind it). Go to
+   **System Settings > Privacy & Security**, scroll down and click **Open Anyway**.
+3. The touchmouse window opens. Click **Open Settings…** next to **Input Monitoring** and
+   **Accessibility**, and switch touchmouse on in each list. The window ticks each one
+   green as soon as it's on, and offers a restart if macOS needs one.
 
-The installer copies the binary to `~/Library/Application Support/touchmouse/`, removes the
-download quarantine flag, and installs a LaunchAgent so it starts at every login.
-The binary is ad-hoc signed, not notarized (no Apple Developer account), so macOS may refuse
-to open it if you double-click it. Running `./install.sh` from Terminal avoids that.
+That's all: touchmouse lives in the menu bar (the hand icon) and starts at every login.
+The menu has **Pause Touch**, **Settings…** and **Quit**. Opening the app again from
+Applications also shows the Settings window.
 
-Remove everything with `./install.sh --uninstall`.
+Updates keep the permissions: every release is signed with the same certificate, so macOS
+recognises a new version as the same app. (Versions before 1.5.0 were signed per build;
+updating from one of those needs the permissions granted once more.)
+
+**Upgrading from 1.4.x or earlier**, which ran as a command-line LaunchAgent: the app
+removes the old `com.touchmouse` LaunchAgent and its files the first time it starts, so
+the two never run at once. You can delete the old Privacy & Security entries for
+`touchmouse` that pointed into `~/Library/Application Support/touchmouse/`.
+
+To uninstall: choose **Quit touchmouse** from its menu, drag the app to the Bin, and remove
+its entries under Privacy & Security. Or, from a source checkout, run `./install.sh --uninstall`.
+
+### Settings
+
+The Settings window has:
+
+- **Scrolling speed** (1× follows the finger) and **glide**, how long a flick keeps coasting
+- **Reverse scroll direction**
+- **Show a ring under a held finger**
+- **Hide the pointer while touching**
+- **Open touchmouse at login**
+
+Changes apply immediately.
 
 ### From source
 
@@ -72,45 +92,44 @@ Building needs only the **Xcode Command Line Tools** (`xcode-select --install`, 
 not the full Xcode app.
 
 ```sh
-./install.sh                       # build, install and start at login
-# or just build and run once:
-swiftc -O touchmouse.swift -o touchmouse
-./touchmouse
+./install.sh             # build touchmouse.app, copy it to /Applications and open it
+./build-app.sh           # just build dist/touchmouse.app
+./package.sh             # build the universal release disk image into dist/
 ```
 
-`./package.sh 1.4.0` builds the universal release zip into `dist/`.
+`build-app.sh` signs with a code-signing certificate named **touchmouse Code Signing** if
+one is in your keychain (or the identity in `TOUCHMOUSE_SIGN_IDENTITY`). A self-signed one
+is enough, and keeping the same certificate is what lets permissions survive rebuilds.
+Without one it signs ad hoc, and each build needs the permissions granted again.
 
-### Options
+### Command line
+
+The app's binary also runs from Terminal. Options given there override the saved settings
+for that run; quit the menu-bar app first so the two don't both handle touches.
 
 ```
-touchmouse --displays          list displays and their indexes
-touchmouse --display N         map touches to display N (default: main display)
-touchmouse --invert-scroll     reverse scroll direction
-touchmouse --scroll-speed X    scroll speed relative to finger movement (default 1.0)
-touchmouse --glide S           how long a flick coasts, in seconds (default 0.65; larger = longer)
-touchmouse --show-cursor       keep the pointer visible while touching
-touchmouse --no-hold-ring      don't show the ring under a held finger
-touchmouse --probe             print raw HID values while you touch (for debugging)
+T=/Applications/touchmouse.app/Contents/MacOS/touchmouse
+$T --displays          list displays and their indexes
+$T --display N         map touches to display N (default: main display)
+$T --invert-scroll     reverse scroll direction
+$T --scroll-speed X    scroll speed relative to finger movement (default 1.0)
+$T --glide S           how long a flick coasts, in seconds (default 0.65; larger = longer)
+$T --show-cursor       keep the pointer visible while touching
+$T --no-hold-ring      don't show the ring under a held finger
+$T --probe             print raw HID values while you touch (for debugging)
 ```
 
-To pass options at login, add them to `ProgramArguments` in
-`~/Library/LaunchAgents/com.touchmouse.plist` and restart the agent.
+Run this way, the permissions belong to the terminal app instead.
 
 ## Permissions
 
-macOS needs two permissions for whichever app launches the tool:
+touchmouse needs two permissions, both under **System Settings > Privacy & Security**:
 
 - **Input Monitoring** to read the touch controller.
-- **Accessibility** to post mouse events.
+- **Accessibility** to post clicks, scrolls and zooms.
 
-Under System Settings > Privacy & Security, click **+**, press Cmd+Shift+G and add:
-
-- the login item: `~/Library/Application Support/touchmouse/touchmouse`
-- or, when running by hand, the terminal app you launch it from (then restart that terminal).
-
-The permissions are tied to the signed binary, so after updating it you may need to remove
-the `touchmouse` entry (**−**) and add it again. Logs are in
-`~/Library/Application Support/touchmouse/touchmouse.log`.
+The Settings window shows whether each is on and opens the right list for you. The app's
+log is `~/Library/Logs/touchmouse.log` (also visible in Console.app).
 
 ## Other monitors
 
@@ -131,9 +150,11 @@ If touches still don't work:
 
 ## Files
 
-- `touchmouse.swift` — the tool
-- `install.sh` — install (prebuilt or built from source) and set up the LaunchAgent
-- `package.sh` — build the universal release zip
+- `touchmouse.swift` — the app and command-line tool (one file)
+- `build-app.sh` — build and sign `touchmouse.app`
+- `package.sh` — build the universal release disk image
+- `install.sh` — build from source, install to /Applications and open it (`--uninstall` removes it)
+- `AppIcon.icns` — the app icon, drawn by `tools/make-icon.swift`
 - `tools/` — small diagnostics used to work this out (`desc`, `diag`, `mode`, `perm`)
 
 ## License
