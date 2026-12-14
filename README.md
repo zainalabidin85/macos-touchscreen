@@ -45,6 +45,17 @@ never see real multi-touch: they get mouse, scroll and zoom events.
 
 ## Install
 
+### With Homebrew
+
+If you use [Homebrew](https://brew.sh), one command installs it:
+
+```sh
+brew install --cask zainalabidin85/tap/touchmouse
+```
+
+Later, `brew upgrade --cask touchmouse` updates it. The first launch still needs
+**Open Anyway** and the two permissions: follow steps 2 to 6 below.
+
 ### From a release (no Xcode needed)
 
 It takes about two minutes, and you only do it once. touchmouse runs on Apple Silicon and
