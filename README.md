@@ -2,6 +2,8 @@
 
 Make a touchscreen monitor work on macOS when it does nothing out of the box.
 
+<img src="docs/demo.gif" width="800" alt="touchmouse demo: pinch-zoom in Maps, flick scrolling, hold to right-click, three-finger Mission Control, and drawing on a lecture PDF with Show Touches">
+
 macOS has no touch input pipeline for external HID touchscreens. This small menu-bar app
 reads the touch controller directly and turns touches into the events a trackpad sends:
 clicks, scrolls with native momentum and edge bounce, pinch to zoom, and Mission Control
