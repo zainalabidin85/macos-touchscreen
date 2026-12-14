@@ -47,7 +47,7 @@ never see real multi-touch: they get mouse, scroll and zoom events.
 
 ### From a release (no Xcode needed)
 
-1. Download `touchmouse-v1.5.0-macos.dmg` from the
+1. Download `touchmouse-v1.6.0-macos.dmg` from the
    [Releases page](https://github.com/zainalabidin85/macos-touchscreen/releases), open it and
    drag **touchmouse** into **Applications**. It runs on Apple Silicon and Intel Macs,
    macOS 13 or later.
@@ -59,8 +59,14 @@ never see real multi-touch: they get mouse, scroll and zoom events.
    green as soon as it's on, and offers a restart if macOS needs one.
 
 That's all: touchmouse lives in the menu bar (the hand icon) and starts at every login.
-The menu has **Pause Touch**, **Settings…** and **Quit**. Opening the app again from
-Applications also shows the Settings window.
+The menu has **Drawing Mode**, **Pause Touch**, **Settings…** and **Quit**. Opening the
+app again from Applications also shows the Settings window.
+
+**Drawing Mode** is for sketching and whiteboard apps (Excalidraw, Paint-style apps): a
+one-finger drag draws (holds the mouse button down) instead of scrolling. A tap is still a
+click, and two-finger scroll, pinch-zoom, two-finger right-click and three-finger swipes
+still work, so you can pan and zoom the canvas without leaving it. The menu-bar icon turns
+into a pencil while it's on. It switches off when touchmouse restarts (`--draw` starts it on).
 
 Updates keep the permissions: every release is signed with the same certificate, so macOS
 recognises a new version as the same app. (Versions before 1.5.0 were signed per build;

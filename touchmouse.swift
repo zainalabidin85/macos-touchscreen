@@ -3,7 +3,7 @@
 //
 //   touchmouse --displays           list displays and their indexes
 //   touchmouse --probe              print raw HID element values while you touch
-//   touchmouse [--display N] [--invert-scroll] [--scroll-speed X] [--glide S] [--show-cursor] [--no-hold-ring]
+//   touchmouse [--display N] [--invert-scroll] [--scroll-speed X] [--glide S] [--show-cursor] [--no-hold-ring] [--draw]
 //       tap = click, double-tap = double-click, drag = scroll, hold then drag = drag,
 //       hold = right-click, two-finger tap = right-click, two-finger drag = scroll,
 //       pinch = zoom, three-finger swipe = Mission Control / App Exposé / switch desktop.
@@ -11,6 +11,7 @@
 //       (--show-cursor keeps it visible). A ring fills around a held finger
 //       (--no-hold-ring turns it off). --glide S sets how long a flick coasts
 //       (seconds for the speed to fall to about a third; default 0.65).
+//       --draw starts in Drawing Mode: one-finger drag draws (mouse drag) instead of scrolling.
 //
 // As touchmouse.app it lives in the menu bar, with a Settings window for the options above
 // and for the two permissions it needs: Input Monitoring and Accessibility.
@@ -20,7 +21,7 @@ import Cocoa
 import IOKit.hid
 import ServiceManagement
 
-let touchmouseVersion = "1.5.0"
+let touchmouseVersion = "1.6.0"
 let args = CommandLine.arguments
 let probe = args.contains("--probe")
 let isApp = Bundle.main.bundlePath.hasSuffix(".app") && !probe && !args.contains("--displays")
@@ -47,6 +48,7 @@ var scrollDirection = args.contains("--invert-scroll") || savedBool("invertScrol
 var hideCursorWhileTouching = !args.contains("--show-cursor") && savedBool("hidePointer", true)
 var showHoldRing = !args.contains("--no-hold-ring") && savedBool("holdRing", true)
 var paused = false                    // menu bar: Pause touch
+var drawing = args.contains("--draw")  // menu bar: Drawing Mode (one finger draws instead of scrolling)
 
 func activeDisplays() -> [CGDirectDisplayID] {
     var ids = [CGDirectDisplayID](repeating: 0, count: 16)
@@ -91,7 +93,9 @@ var contacts: [Int: Contact] = [:]
 //   two fingers, pinch          -> zoom
 //   three fingers, swipe        -> up: Mission Control, down: App Exposé, left/right: switch desktop
 // Scrolls carry trackpad scroll phases, so apps do their own smooth scrolling and edge bounce.
-enum Mode { case idle, pending, held, panning, dragging, twoFinger, scrolling, pinching, swiping, consumed }
+// Drawing Mode: one finger presses the mouse button straight away and drags it (a pen for
+// sketching apps); a tap is still a click, and two- and three-finger gestures still work.
+enum Mode { case idle, pending, held, panning, dragging, inking, twoFinger, scrolling, pinching, swiping, consumed }
 var mode = Mode.idle
 var primaryKey = 0
 var startPoint = CGPoint.zero
@@ -116,6 +120,9 @@ let flickWindow = 0.08            // seconds of movement before lift-off that se
 let pinchThreshold = 15.0         // change in finger spread (points) that makes two fingers a pinch
 let swipeThreshold = 80.0         // points three fingers must travel to trigger a swipe
 let twoFingerTapTime = 0.35       // seconds
+let inkThreshold = 3.0            // points a drawing finger moves before the pen goes down
+let inkDelay = 0.08               // ...or seconds it rests; till then a second finger makes it a gesture
+var inkTimer: Timer?
 
 func point(_ c: Contact) -> CGPoint {
     let b = CGDisplayBounds(touchDisplay())
@@ -151,6 +158,14 @@ func centroid(_ fingers: [Contact]) -> CGPoint {
 func spread(_ fingers: [Contact]) -> Double {
     let c = centroid(fingers)
     return fingers.map(point).map { hypot($0.x - c.x, $0.y - c.y) }.reduce(0, +) / Double(fingers.count)
+}
+
+// Timers the gestures rely on run in common modes too, so they keep firing while a menu is open.
+@discardableResult
+func touchTimer(withTimeInterval t: TimeInterval, repeats: Bool, block: @escaping (Timer) -> Void) -> Timer {
+    let timer = Timer(timeInterval: t, repeats: repeats, block: block)
+    RunLoop.main.add(timer, forMode: .common)
+    return timer
 }
 
 // MARK: press-and-hold ring
@@ -260,7 +275,7 @@ final class HoldRing {
         guard showHoldRing else { return }
         appearTimer?.invalidate()
         generation += 1
-        appearTimer = Timer.scheduledTimer(withTimeInterval: ringAppearDelay, repeats: false) { [self] _ in
+        appearTimer = touchTimer(withTimeInterval: ringAppearDelay, repeats: false) { [self] _ in
             appearTimer = nil
             place(centredOn: p)
             now {
@@ -346,6 +361,21 @@ final class HoldRing {
 NSApplication.shared.setActivationPolicy(.accessory)
 let holdRing = HoldRing()
 
+func cancelInk() {
+    inkTimer?.invalidate()
+    inkTimer = nil
+}
+
+// Drawing Mode: the pen goes down where the finger first touched.
+func startInk() {
+    // A slower tap also comes this way, so count quick repeats as double-clicks here too.
+    let near = hypot(startPoint.x - lastTapPoint.x, startPoint.y - lastTapPoint.y) < 30
+    clickCount = Date().timeIntervalSince(lastTapTime) < 0.5 && near ? clickCount + 1 : 1
+    post(.leftMouseDown, startPoint, clicks: clickCount)
+    lastPoint = startPoint
+    mode = .inking
+}
+
 func cancelLongPress() {
     if longPressTimer != nil { holdRing.cancel() }
     longPressTimer?.invalidate()
@@ -384,7 +414,7 @@ func showPointer() {
 }
 
 // A real mouse or trackpad moved the pointer away from where touchmouse left it: show it again.
-Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { _ in
+touchTimer(withTimeInterval: 0.2, repeats: true) { _ in
     guard cursorHidden, Date().timeIntervalSince(lastTouchTime) > 0.3,
           let cur = CGEvent(source: nil)?.location else { return }
     if hypot(cur.x - lastPosted.x, cur.y - lastPosted.y) > 4 { showPointer() }
@@ -421,7 +451,7 @@ func startMomentum() {
     guard hypot(scrollVelocity.x, scrollVelocity.y) > 150 else { return }
     var first = true
     var last = Date()
-    momentumTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 120, repeats: true) { _ in
+    momentumTimer = touchTimer(withTimeInterval: 1.0 / 120, repeats: true) { _ in
         // Decay by elapsed time, so a late timer tick does not shorten the glide.
         let now = Date(), dt = min(now.timeIntervalSince(last), 0.05)
         last = now
@@ -557,8 +587,17 @@ func update() {
             startPoint = point(c)
             lastPoint = startPoint
             mode = .pending
+            if drawing {
+                // Wait a moment before pressing, so a second finger landing makes a gesture, not a stroke.
+                inkTimer = touchTimer(withTimeInterval: inkDelay, repeats: false) { _ in
+                    inkTimer = nil
+                    guard mode == .pending, drawing else { return }
+                    startInk()
+                }
+                return
+            }
             holdRing.begin(at: startPoint, holdTime: longPressDelay)
-            longPressTimer = Timer.scheduledTimer(withTimeInterval: longPressDelay, repeats: false) { _ in
+            longPressTimer = touchTimer(withTimeInterval: longPressDelay, repeats: false) { _ in
                 longPressTimer = nil
                 guard mode == .pending else { return }
                 mode = .held
@@ -567,8 +606,10 @@ func update() {
         }
     case .pending:
         if fingers.count >= 2 {
+            cancelInk()
             beginMulti(fingers)
         } else if fingers.isEmpty {
+            cancelInk()
             cancelLongPress()
             let p = startPoint
             if Date().timeIntervalSince(lastTapTime) < 0.4,
@@ -584,7 +625,14 @@ func update() {
             mode = .idle
         } else if let c = contacts[primaryKey], c.tip {
             let p = point(c)
-            if hypot(p.x - startPoint.x, p.y - startPoint.y) > dragThreshold {
+            if inkTimer != nil {
+                if hypot(p.x - startPoint.x, p.y - startPoint.y) > inkThreshold {
+                    cancelInk()
+                    startInk()
+                    post(.leftMouseDragged, p)
+                    lastPoint = p
+                }
+            } else if hypot(p.x - startPoint.x, p.y - startPoint.y) > dragThreshold {
                 clickCount = 1
                 beginScroll(at: startPoint)
                 mode = .panning
@@ -623,6 +671,18 @@ func update() {
             lastPoint = p
         } else {
             endScroll()
+            mode = fingers.isEmpty ? .idle : .consumed
+        }
+    case .inking:
+        if let c = contacts[primaryKey], c.tip {
+            let p = point(c)
+            if p != lastPoint { post(.leftMouseDragged, p, clicks: clickCount) }
+            lastPoint = p
+        } else {
+            post(.leftMouseUp, lastPoint, clicks: clickCount)
+            let tapped = hypot(lastPoint.x - startPoint.x, lastPoint.y - startPoint.y) < inkThreshold
+            lastTapTime = tapped ? Date() : .distantPast
+            lastTapPoint = startPoint
             mode = fingers.isEmpty ? .idle : .consumed
         }
     case .dragging:
@@ -776,7 +836,9 @@ NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNo
 }
 IOHIDManagerRegisterDeviceMatchingCallback(manager, deviceAdded, nil)
 IOHIDManagerRegisterDeviceRemovalCallback(manager, deviceRemoved, nil)
-IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetCurrent(), CFRunLoopMode.defaultMode.rawValue)
+// Common modes, not just the default one: while touchmouse's own menu or a slider is being
+// tracked the loop runs in event-tracking mode, and touches must still arrive to use them.
+IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetCurrent(), CFRunLoopMode.commonModes.rawValue)
 
 // Without Input Monitoring the open fails. The app keeps running and tries again once the
 // permission is granted (the Settings window offers a restart if macOS still refuses).
@@ -824,14 +886,35 @@ func relaunch() {
     NSApp.terminate(nil)
 }
 
+// Ends whatever the fingers are doing, releasing a held button, so a mode change starts clean.
+func resetTouch() {
+    if mode == .inking || mode == .dragging { post(.leftMouseUp, lastPoint) }
+    cancelInk()
+    cancelLongPress()
+    stopMomentum()
+    contacts.removeAll()
+    mode = .idle
+    holdRing.cancel()
+}
+
+func setDrawing(_ on: Bool) {
+    resetTouch()
+    drawing = on
+    updateStatusIcon()
+    print("Drawing Mode \(on ? "on" : "off")")
+}
+
+func updateStatusIcon() {
+    let icon = NSImage(systemSymbolName: drawing ? "pencil.tip" : "hand.tap",
+                       accessibilityDescription: drawing ? "touchmouse (Drawing Mode)" : "touchmouse")
+    icon?.isTemplate = true
+    statusItem?.button?.image = icon
+}
+
 func setPaused(_ on: Bool) {
     paused = on
     if on {
-        cancelLongPress()
-        stopMomentum()
-        contacts.removeAll()
-        mode = .idle
-        holdRing.cancel()
+        resetTouch()
         showPointer()
     }
 }
@@ -1055,6 +1138,7 @@ final class MenuController: NSObject, NSMenuDelegate {
     let menu = NSMenu()
     let state = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     let pause = NSMenuItem(title: "Pause Touch", action: #selector(togglePause), keyEquivalent: "")
+    let draw = NSMenuItem(title: "Drawing Mode", action: #selector(toggleDrawing), keyEquivalent: "")
 
     override init() {
         super.init()
@@ -1062,6 +1146,9 @@ final class MenuController: NSObject, NSMenuDelegate {
         menu.addItem(NSMenuItem(title: "touchmouse \(touchmouseVersion)", action: nil, keyEquivalent: ""))
         menu.addItem(state)
         menu.addItem(.separator())
+        draw.target = self
+        draw.toolTip = "One finger draws (presses and drags) instead of scrolling"
+        menu.addItem(draw)
         pause.target = self
         menu.addItem(pause)
         let s = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
@@ -1076,9 +1163,13 @@ final class MenuController: NSObject, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         state.title = !allPermissionsGranted() ? "Permissions needed: open Settings"
                     : paused ? "Paused"
-                    : touchDevices.isEmpty ? "No touchscreen connected" : "Touchscreen active"
+                    : touchDevices.isEmpty ? "No touchscreen connected"
+                    : drawing ? "Drawing Mode: one finger draws" : "Touchscreen active"
         pause.state = paused ? .on : .off
+        draw.state = drawing ? .on : .off
     }
+
+    @objc func toggleDrawing() { setDrawing(!drawing) }
 
     @objc func togglePause() {
         setPaused(!paused)
@@ -1117,9 +1208,7 @@ if isApp {
 
     menuController = MenuController()
     statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    let icon = NSImage(systemSymbolName: "hand.tap", accessibilityDescription: "touchmouse")
-    icon?.isTemplate = true
-    statusItem?.button?.image = icon
+    updateStatusIcon()
     statusItem?.menu = menuController?.menu
     // First launch: start at login by default, and show the window that walks through permissions.
     if !defaults.bool(forKey: "launchedBefore") {
