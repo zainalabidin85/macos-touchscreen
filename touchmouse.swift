@@ -3,7 +3,7 @@
 //
 //   touchmouse --displays           list displays and their indexes
 //   touchmouse --probe              print raw HID element values while you touch
-//   touchmouse [--display N] [--invert-scroll] [--scroll-speed X] [--glide S] [--show-cursor] [--no-hold-ring] [--draw]
+//   touchmouse [--display N] [--invert-scroll] [--scroll-speed X] [--glide S] [--show-cursor] [--no-hold-ring] [--draw] [--show-touches]
 //       tap = click, double-tap = double-click, drag = scroll, hold then drag = drag,
 //       hold = right-click, two-finger tap = right-click, two-finger drag = scroll,
 //       pinch = zoom, three-finger swipe = Mission Control / App Exposé / switch desktop.
@@ -12,6 +12,7 @@
 //       (--no-hold-ring turns it off). --glide S sets how long a flick coasts
 //       (seconds for the speed to fall to about a third; default 0.65).
 //       --draw starts in Drawing Mode: one-finger drag draws (mouse drag) instead of scrolling.
+//       --show-touches draws a circle under each finger (for screen recordings and presenting).
 //
 // As touchmouse.app it lives in the menu bar, with a Settings window for the options above
 // and for the two permissions it needs: Input Monitoring and Accessibility.
@@ -21,7 +22,7 @@ import Cocoa
 import IOKit.hid
 import ServiceManagement
 
-let touchmouseVersion = "1.6.0"
+let touchmouseVersion = "1.7.0"
 let args = CommandLine.arguments
 let probe = args.contains("--probe")
 let isApp = Bundle.main.bundlePath.hasSuffix(".app") && !probe && !args.contains("--displays")
@@ -47,6 +48,7 @@ var glideTime = argValue("--glide") ?? savedDouble("glide", 0.65)               
 var scrollDirection = args.contains("--invert-scroll") || savedBool("invertScroll", false) ? -1.0 : 1.0
 var hideCursorWhileTouching = !args.contains("--show-cursor") && savedBool("hidePointer", true)
 var showHoldRing = !args.contains("--no-hold-ring") && savedBool("holdRing", true)
+var showTouches = args.contains("--show-touches") || savedBool("showTouches", false)  // a circle under each finger
 var paused = false                    // menu bar: Pause touch
 var drawing = args.contains("--draw")  // menu bar: Drawing Mode (one finger draws instead of scrolling)
 
@@ -360,6 +362,104 @@ final class HoldRing {
 // An accessory app may put windows on screen without a Dock icon or menu bar.
 NSApplication.shared.setActivationPolicy(.accessory)
 let holdRing = HoldRing()
+
+// MARK: show touches
+// A soft circle under every finger on the screen, like iPhone's Show Touches, so screen
+// recordings and audiences can see where you touch. One click-through window covers the
+// touch display and holds a layer per finger; moving layers keeps up with the finger,
+// where moving windows lags behind.
+
+let touchDotDiameter: CGFloat = 44
+
+final class TouchDots {
+    var window: NSWindow?
+    var dots: [Int: CALayer] = [:]
+    var displayBounds = CGRect.zero
+
+    func makeWindow() -> NSWindow {
+        let w = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
+        w.isOpaque = false
+        w.backgroundColor = .clear
+        w.hasShadow = false
+        w.ignoresMouseEvents = true
+        w.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.overlayWindow)))
+        w.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        let root = NSView()
+        root.wantsLayer = true
+        w.contentView = root
+        return w
+    }
+
+    func makeDot() -> CALayer {
+        let d = CALayer()
+        d.bounds = CGRect(x: 0, y: 0, width: touchDotDiameter, height: touchDotDiameter)
+        d.cornerRadius = touchDotDiameter / 2
+        d.backgroundColor = NSColor.white.withAlphaComponent(0.4).cgColor
+        d.borderColor = NSColor.white.withAlphaComponent(0.95).cgColor
+        d.borderWidth = 2.5
+        d.shadowColor = NSColor.black.cgColor   // shows on white pages as well as dark ones
+        d.shadowOpacity = 0.45
+        d.shadowRadius = 4
+        d.shadowOffset = .zero
+        return d
+    }
+
+    // Cover the touch display; looked up each time, so display changes and wake need nothing.
+    func coverDisplay(_ w: NSWindow) {
+        let b = CGDisplayBounds(touchDisplay())
+        let primaryHeight = CGDisplayBounds(CGMainDisplayID()).height
+        if b != displayBounds || !w.isVisible {
+            displayBounds = b
+            w.setFrame(NSRect(x: b.origin.x, y: primaryHeight - b.origin.y - b.height, width: b.width, height: b.height),
+                       display: false)
+        }
+    }
+
+    // Match the circles to the fingers now on the screen.
+    func sync() {
+        let down = showTouches ? contacts.filter { $0.value.tip } : [:]
+        if down.isEmpty && dots.isEmpty { return }
+        let w = window ?? makeWindow()
+        window = w
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)    // follow the finger without lag
+        if !down.isEmpty { coverDisplay(w) }
+        for (key, c) in down {
+            let dot = dots[key] ?? {
+                let d = makeDot()
+                w.contentView!.layer!.addSublayer(d)
+                dots[key] = d
+                return d
+            }()
+            let p = point(c)
+            dot.position = CGPoint(x: p.x - displayBounds.origin.x, y: displayBounds.height - (p.y - displayBounds.origin.y))
+        }
+        CATransaction.commit()
+        if !down.isEmpty && !w.isVisible { w.orderFrontRegardless() }
+        for (key, dot) in dots where down[key] == nil {   // lifted: fade and grow a little
+            dots[key] = nil
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(0.2)
+            CATransaction.setCompletionBlock { dot.removeFromSuperlayer() }
+            dot.opacity = 0
+            dot.transform = CATransform3DMakeScale(1.25, 1.25, 1)
+            CATransaction.commit()
+        }
+        if down.isEmpty {                         // all lifted: take the window away after the fade
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [self] in
+                if dots.isEmpty { window?.orderOut(nil) }
+            }
+        }
+    }
+}
+let touchDots = TouchDots()
+
+func setShowTouches(_ on: Bool) {
+    showTouches = on
+    defaults.set(on, forKey: "showTouches")
+    touchDots.sync()
+    print("Show Touches \(on ? "on" : "off")")
+}
 
 func cancelInk() {
     inkTimer?.invalidate()
@@ -773,11 +873,12 @@ let callback: IOHIDValueCallback = { _, _, _, value in
         c.y = hi > lo ? min(max(Double(v - lo) / Double(hi - lo), 0), 1) : 0
         contacts[key] = c
         update()
+        touchDots.sync()
     case (0x0d, 0x42):                       // Tip Switch
         let was = c.tip
         c.tip = v != 0
         contacts[key] = c
-        if was && !c.tip { update() }   // release
+        if was && !c.tip { update(); touchDots.sync() }   // release
     default:
         break
     }
@@ -895,6 +996,7 @@ func resetTouch() {
     contacts.removeAll()
     mode = .idle
     holdRing.cancel()
+    touchDots.sync()
 }
 
 func setDrawing(_ on: Bool) {
@@ -945,6 +1047,8 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     let deviceLabel = NSTextField(labelWithString: "")
     let speedLabel = NSTextField(labelWithString: ""), glideLabel = NSTextField(labelWithString: "")
     let loginBox = NSButton(checkboxWithTitle: "Open touchmouse at login", target: nil, action: nil)
+    let touchesBox = NSButton(checkboxWithTitle: "Show a circle under each finger (for recordings and presenting)",
+                              target: nil, action: nil)
     var pollTimer: Timer?
 
     override init() {
@@ -1012,6 +1116,8 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         }
 
         loginBox.target = self
+        touchesBox.target = self
+        touchesBox.action = #selector(touchesChanged)
         loginBox.action = #selector(loginChanged)
         restartButton.target = self
         restartButton.action = #selector(restart)
@@ -1035,6 +1141,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             header("Touch"),
             check("Show a ring under a held finger", showHoldRing, #selector(ringChanged)),
             check("Hide the pointer while touching", hideCursorWhileTouching, #selector(hideChanged)),
+            touchesBox,
             loginBox,
             note("touchmouse \(touchmouseVersion) · Hold 0.6 s for right-click; two fingers scroll and pinch; three fingers switch spaces."),
         ]
@@ -1088,6 +1195,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
                                                                : "\(names.sorted().joined(separator: ", ")) connected."
         deviceLabel.isHidden = deviceLabel.stringValue.isEmpty
         loginBox.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        touchesBox.state = showTouches ? .on : .off
         statusItem?.button?.appearsDisabled = paused || !allPermissionsGranted()
     }
 
@@ -1113,6 +1221,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         scrollDirection = b.state == .on ? -1 : 1
         defaults.set(b.state == .on, forKey: "invertScroll")
     }
+    @objc func touchesChanged(_ b: NSButton) { setShowTouches(b.state == .on) }
     @objc func ringChanged(_ b: NSButton) {
         showHoldRing = b.state == .on
         defaults.set(showHoldRing, forKey: "holdRing")
@@ -1139,6 +1248,7 @@ final class MenuController: NSObject, NSMenuDelegate {
     let state = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     let pause = NSMenuItem(title: "Pause Touch", action: #selector(togglePause), keyEquivalent: "")
     let draw = NSMenuItem(title: "Drawing Mode", action: #selector(toggleDrawing), keyEquivalent: "")
+    let touches = NSMenuItem(title: "Show Touches", action: #selector(toggleShowTouches), keyEquivalent: "")
 
     override init() {
         super.init()
@@ -1149,6 +1259,9 @@ final class MenuController: NSObject, NSMenuDelegate {
         draw.target = self
         draw.toolTip = "One finger draws (presses and drags) instead of scrolling"
         menu.addItem(draw)
+        touches.target = self
+        touches.toolTip = "A circle under each finger, for screen recordings and presenting"
+        menu.addItem(touches)
         pause.target = self
         menu.addItem(pause)
         let s = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
@@ -1167,6 +1280,12 @@ final class MenuController: NSObject, NSMenuDelegate {
                     : drawing ? "Drawing Mode: one finger draws" : "Touchscreen active"
         pause.state = paused ? .on : .off
         draw.state = drawing ? .on : .off
+        touches.state = showTouches ? .on : .off
+    }
+
+    @objc func toggleShowTouches() {
+        setShowTouches(!showTouches)
+        settings?.refresh()
     }
 
     @objc func toggleDrawing() { setDrawing(!drawing) }
