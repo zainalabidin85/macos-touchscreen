@@ -47,20 +47,51 @@ never see real multi-touch: they get mouse, scroll and zoom events.
 
 ### From a release (no Xcode needed)
 
-1. Download `touchmouse-v1.7.0-macos.dmg` from the
-   [Releases page](https://github.com/zainalabidin85/macos-touchscreen/releases), open it and
-   drag **touchmouse** into **Applications**. It runs on Apple Silicon and Intel Macs,
-   macOS 13 or later.
-2. Open **touchmouse** from Applications. The first time, macOS says it can't verify the app
-   (it isn't notarized: there's no paid Apple Developer account behind it). Go to
-   **System Settings > Privacy & Security**, scroll down and click **Open Anyway**.
-3. The touchmouse window opens. Click **Open Settings…** next to **Input Monitoring** and
-   **Accessibility**, and switch touchmouse on in each list. The window ticks each one
-   green as soon as it's on, and offers a restart if macOS needs one.
+It takes about two minutes, and you only do it once. touchmouse runs on Apple Silicon and
+Intel Macs with macOS 13 or later.
 
-That's all: touchmouse lives in the menu bar (the hand icon) and starts at every login.
-The menu has **Drawing Mode**, **Show Touches**, **Pause Touch**, **Settings…** and **Quit**. Opening the
-app again from Applications also shows the Settings window.
+**1. Download and copy the app.** Download `touchmouse-v1.7.0-macos.dmg` from the
+[Releases page](https://github.com/zainalabidin85/macos-touchscreen/releases) and open it.
+Drag **touchmouse** onto the **Applications** folder.
+
+<img src="docs/install/1-drag-to-applications.png" width="460" alt="The disk image window: drag touchmouse onto Applications">
+
+**2. Open it once, and click Done.** Open **touchmouse** from your Applications folder.
+The first time, macOS says it can't verify the app. That's expected: touchmouse is free
+and isn't notarized, because there's no paid Apple Developer account behind it. Click
+**Done** (not Move to Trash).
+
+<img src="docs/install/2-not-opened.png" width="230" alt="macOS dialog: touchmouse Not Opened, with Move to Trash and Done buttons">
+
+**3. Allow it in Privacy & Security.** Open **System Settings > Privacy & Security** and
+scroll to the bottom. Next to *"touchmouse" was blocked to protect your Mac*, click
+**Open Anyway**. macOS asks once more: click **Open Anyway** again and enter your Mac
+password if it asks for it.
+
+<img src="docs/install/3-open-anyway.png" width="460" alt="Privacy & Security, Security section: Open Anyway next to touchmouse was blocked">
+
+**4. Give touchmouse its two permissions.** The touchmouse window opens. Click
+**Open Settings…** next to **Input Monitoring**.
+
+<img src="docs/install/4-permissions-needed.png" width="460" alt="touchmouse window: Input Monitoring and Accessibility both Needed, each with an Open Settings button">
+
+**5. Switch touchmouse on.** In the list that opens, switch **touchmouse** on (the button
+has already added it to the list). Then go back to the touchmouse window, click
+**Open Settings…** next to **Accessibility**, and switch it on there too.
+
+<img src="docs/install/5-switch-on.png" width="460" alt="System Settings: touchmouse switched on in Input Monitoring and in Accessibility">
+
+**6. Done.** Both permissions turn green, and the window shows your touchscreen as
+connected. If macOS needs a restart of the app to apply Input Monitoring, the window shows a
+**Restart touchmouse** button. Touch the screen: it works.
+
+<img src="docs/install/6-all-set.png" width="460" alt="touchmouse window: Input Monitoring On, Accessibility On, LGD AIT Touch Controller connected">
+
+From now on touchmouse lives in the menu bar (the hand icon) and starts at every login.
+The menu has **Drawing Mode**, **Show Touches**, **Pause Touch**, **Settings…** and **Quit**.
+Opening the app again from Applications also shows the Settings window.
+
+<img src="docs/install/7-menu.png" width="250" alt="The touchmouse menu: Drawing Mode, Show Touches, Pause Touch, Settings, Quit">
 
 **Drawing Mode** is for sketching and whiteboard apps (Excalidraw, Paint-style apps): a
 one-finger drag draws (holds the mouse button down) instead of scrolling. A tap is still a
@@ -93,9 +124,12 @@ The Settings window has:
 - **Reverse scroll direction**
 - **Show a ring under a held finger**
 - **Hide the pointer while touching**
+- **Show a circle under each finger** (Show Touches)
 - **Open touchmouse at login**
 
 Changes apply immediately.
+
+<img src="docs/install/settings.png" width="460" alt="The touchmouse Settings window">
 
 ### From source
 
